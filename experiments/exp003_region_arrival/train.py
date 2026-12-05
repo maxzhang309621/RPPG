@@ -93,7 +93,7 @@ def _windows(count, fs, win_sec, step_sec):
 
 def _prepare_clip(clip):
     rgb_f, rgb_c, rgb_b, fraction = region_rgb(clip["frames"], clip["landmarks"])
-    return {
+    prepared = {
         **{key: clip[key] for key in ("clip_id", "subject", "path", "fs", "rotation_deg", "pair_key")},
         "rgb_f": rgb_f,
         "rgb_c": rgb_c,
@@ -101,6 +101,10 @@ def _prepare_clip(clip):
         "bvp": clip["bvp"],
         "background_fraction": fraction,
     }
+    for key in ("dataset", "tier", "light", "motion", "note", "start_frame", "n_frames", "face_detect_rate"):
+        if key in clip:
+            prepared[key] = clip[key]
+    return prepared
 
 
 def _measure_span(sample, mode, cfg):
@@ -277,6 +281,217 @@ def _median_delay(samples, cfg):
     return _median(delays)
 
 
+def _compact_window(item):
+    keys = (
+        "projection",
+        "frequency_hz",
+        "delay_ms",
+        "delay_std_ms",
+        "n_beats",
+        "vetoed_hz",
+        "contact_match_rate",
+        "forehead_contact_jitter_ms",
+        "cheek_contact_jitter_ms",
+        "accepted",
+        "reason",
+        "start",
+        "clip_id",
+    )
+    return {key: item.get(key) for key in keys}
+
+
+def _measure_modes(sample, cfg, weights):
+    measured = {
+        "green_combo_pos": [_compact_window(item) for item in _measure_span(sample, "pos", cfg)],
+        "luminance": [_compact_window(item) for item in _measure_span(sample, "luma", cfg)],
+    }
+    if weights is not None:
+        measured["green_combo_fit"] = [_compact_window(item) for item in _measure_span(sample, weights, cfg)]
+    return measured
+
+
+def _any_accepted(measured, names=("green_combo_pos", "luminance")):
+    for name in names:
+        if any(item["accepted"] for item in measured.get(name, [])):
+            return True
+    return False
+
+
+def _clip_report(sample, measured):
+    return {
+        "clip_id": sample["clip_id"],
+        "dataset": sample.get("dataset"),
+        "tier": sample.get("tier"),
+        "subject": sample["subject"],
+        "path": sample["path"],
+        "light": sample.get("light"),
+        "motion": sample.get("motion"),
+        "note": sample.get("note"),
+        "start_frame": sample.get("start_frame"),
+        "n_frames": sample.get("n_frames", len(sample["bvp"])),
+        "fs": sample["fs"],
+        "face_detect_rate": sample.get("face_detect_rate"),
+        "background_fraction": sample["background_fraction"],
+        "rotation_deg": sample["rotation_deg"],
+        "projections": measured,
+    }
+
+
+def _fit_weights(samples, cfg):
+    pieces = _fit_samples(samples, cfg)
+    if not pieces:
+        return None, None, None
+    weights, before, after = fit_green_weights(
+        pieces, steps=int(cfg["fit_steps"]), lr=float(cfg["fit_lr"]), band=(cfg["band_lo"], cfg["band_hi"])
+    )
+    return weights, before, after
+
+
+def _write_roi(clip, roi_dir):
+    if not roi_dir or clip["frames"] is None or not len(clip["frames"]):
+        return
+    from sources import save_roi_preview
+
+    preview = Path(roi_dir) / f"{clip['clip_id']}.jpg"
+    preview.parent.mkdir(parents=True, exist_ok=True)
+    mid = len(clip["frames"]) // 2
+    points = None if clip["landmarks"] is None else clip["landmarks"][mid]
+    save_roi_preview(clip["frames"][mid], points, preview)
+
+
+def _drop_frames(clip):
+    clip["frames"] = None
+
+
+def run_local_debug(args, cfg):
+    """每套最多 max_subjects 人，每段 max_seconds 秒。失败再试一次 20 秒之后的同样长度。"""
+    from sources import (
+        close_mmpd,
+        mmpd_subject_ids,
+        mmpd_targets,
+        open_mmpd,
+        pure_targets,
+        read_pure,
+        read_ubfc,
+        slice_mmpd,
+        summarize_mmpd_labels,
+        ubfc_targets,
+    )
+
+    print("local debug: locating short clips", file=sys.stderr)
+    fs_nominal = 30.0
+    max_frames = max(1, int(round(float(args.max_seconds) * fs_nominal)))
+    retry_start = int(round(20.0 * fs_nominal))
+    face_model = args.face_model or None
+    groups = []
+
+    if args.pure_root:
+        clips = []
+        for path in pure_targets(args.pure_root, args.max_subjects):
+            print(f"PURE {path.name} first slice", file=sys.stderr)
+            first = read_pure(path, 0, max_frames, face_model)
+            clips.append(("first", first, path))
+        groups.append({"name": "PURE_indoor", "tier": "indoor_debug", "kind": "pure", "pending": clips})
+
+    if args.ubfc_root:
+        clips = []
+        for path in ubfc_targets(args.ubfc_root, args.max_subjects):
+            print(f"UBFC {path.name} first slice", file=sys.stderr)
+            first = read_ubfc(path, 0, max_frames, face_model)
+            clips.append(("first", first, path))
+        groups.append({"name": "UBFC_indoor", "tier": "indoor_debug", "kind": "ubfc", "pending": clips})
+
+    mmpd_summary = None
+    if args.mmpd_root:
+        print("MMPD labels (no video)", file=sys.stderr)
+        mmpd_summary = summarize_mmpd_labels(args.mmpd_root)
+        subject_ids = mmpd_subject_ids(args.mmpd_root, args.max_subjects)
+        for tier, light, motion in (
+            ("mmpd_stationary", "LED-low", "Stationary"),
+            ("mmpd_walking", "LED-low", "Walking"),
+        ):
+            pending = []
+            for item in mmpd_targets(args.mmpd_root, subject_ids, light, motion):
+                print(f"MMPD queued {item['path'].name} {light} {motion}", file=sys.stderr)
+                pending.append({"path": item["path"], "subject": item["subject"], "tier": tier})
+            groups.append({"name": tier, "tier": tier, "kind": "mmpd", "pending": pending})
+
+    group_reports = []
+    for group in groups:
+        kept_samples = []
+        clip_reports = []
+        for pending in group["pending"]:
+            kind = group["kind"]
+            bundle = None
+            if kind == "mmpd":
+                print(f"MMPD load {pending['path'].name}", file=sys.stderr)
+                bundle = open_mmpd(pending["path"])
+                first = slice_mmpd(bundle, 0, max_frames, face_model, pending["tier"], pending["subject"])
+            else:
+                _, first, path = pending
+            prepared = _prepare_clip(first)
+            _write_roi(first, args.roi_dir)
+            _drop_frames(first)
+            pos_luma = _measure_modes(prepared, cfg, None)
+            chosen = prepared
+            chosen_measured = pos_luma
+            if not _any_accepted(pos_luma):
+                print(f"retry later slice {prepared['clip_id']}", file=sys.stderr)
+                if kind == "pure":
+                    second = read_pure(path, retry_start, max_frames, face_model)
+                elif kind == "ubfc":
+                    second = read_ubfc(path, retry_start, max_frames, face_model)
+                else:
+                    second = slice_mmpd(bundle, retry_start, max_frames, face_model, pending["tier"], pending["subject"])
+                _write_roi(second, args.roi_dir)
+                second_sample = _prepare_clip(second)
+                _drop_frames(second)
+                second_measured = _measure_modes(second_sample, cfg, None)
+                clip_reports.append({**_clip_report(prepared, pos_luma), "used": False})
+                chosen = second_sample
+                chosen_measured = second_measured
+            if bundle is not None:
+                close_mmpd(bundle)
+            kept_samples.append(chosen)
+            clip_reports.append({**_clip_report(chosen, chosen_measured), "used": True})
+        weights, loss_before, loss_after = _fit_weights(kept_samples, cfg)
+        if weights is not None:
+            for sample, report in zip(kept_samples, [item for item in clip_reports if item.get("used")]):
+                report["projections"]["green_combo_fit"] = [
+                    _compact_window(item) for item in _measure_span(sample, weights, cfg)
+                ]
+                report.pop("fit_pending", None)
+        rotation = _rotation_report(kept_samples, cfg)
+        group_reports.append(
+            {
+                "name": group["name"],
+                "tier": group["tier"],
+                "n_clips_used": len(kept_samples),
+                "weights": None if weights is None else [round(float(item), 4) for item in weights],
+                "fit_loss_before": loss_before,
+                "fit_loss_after": loss_after,
+                "fit_note": "权重在同一批短片段上拟合，只作为绿通道组合的另一路。POS 和亮度不依赖这次拟合。",
+                "rotation_control": rotation,
+                "clips": clip_reports,
+            }
+        )
+
+    return {
+        "status": "debug_subset",
+        "what_this_is_not": "不是户外树影实验。没有用时间差换算心率。",
+        "max_subjects": int(args.max_subjects),
+        "max_seconds": float(args.max_seconds),
+        "contact_note": "接触式只有一路指尖或血氧仪脉搏。前额减脸颊是配到同一次接触式峰上的两个皮肤峰之差。相对接触式的误差是这两个峰时刻去掉中位数滞后之后的抖动，不是第二路接触式给出的区域差真值。",
+        "mmpd_labels": mmpd_summary,
+        "mmpd_author_cross": (
+            "Tang 等 arXiv:2302.03840 第 IV.A 节：运动对照排除了自然光，光照对照排除了步行，用来避免混杂。"
+            "发布的 mat 里自然光和 Walking 的交叉仍然在，见 mmpd_labels.n_nature_and_walking。"
+            "这次步行档只用 LED-low 的 Walking，没有跑这个交叉，也没有把它写成户外树影。"
+        ),
+        "groups": group_reports,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description="前额相对脸颊的峰到达时间差，初版训练入口")
     parser.add_argument("--config", default=str(HERE / "config.yaml"))
@@ -285,6 +500,13 @@ def main():
     parser.add_argument("--skip-self-check", action="store_true")
     parser.add_argument("--rotation-control", dest="rotation", action="store_true")
     parser.add_argument("--no-rotation-control", dest="rotation", action="store_false")
+    parser.add_argument("--pure-root", default="")
+    parser.add_argument("--ubfc-root", default="")
+    parser.add_argument("--mmpd-root", default="")
+    parser.add_argument("--face-model", default="")
+    parser.add_argument("--roi-dir", default="")
+    parser.add_argument("--max-subjects", type=int, default=2)
+    parser.add_argument("--max-seconds", type=float, default=15.0)
     parser.set_defaults(rotation=None)
     args = parser.parse_args()
     cfg = load_config(args.config)
@@ -294,7 +516,10 @@ def main():
     report = {"experiment": cfg.get("experiment", "exp003_region_arrival")}
     if not args.skip_self_check:
         report["self_check"] = run_self_check()
-    if not args.self_check_only:
+    local_debug = bool(args.pure_root or args.ubfc_root or args.mmpd_root)
+    if not args.self_check_only and local_debug:
+        report["dataset_run"] = run_local_debug(args, cfg)
+    elif not args.self_check_only:
         records = inventory(args.data_root)
         report["inventory"] = summarize_inventory(records)
         usable = usable_records(records)

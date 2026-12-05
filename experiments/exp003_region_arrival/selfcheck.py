@@ -3,7 +3,7 @@
 import numpy as np
 
 from fit import fit_green_weights, fit_shared_fir
-from rois import fixed_masks, region_rgb
+from rois import fixed_masks, masks_from_landmarks, region_rgb
 from signals import bandpass, beat_delays, delays_agree, measure_projection, peak_times, rotation_decision
 
 
@@ -80,8 +80,26 @@ def _pair_delay_ms(fore, cheek, contact, fs, frequency):
     return float(np.median(np.asarray(delays)) * 1000.0), match_rate
 
 
+def _assert_face_box_leaves_background():
+    """脸没有铺满画面时，脸框外必须留下背景。全 1 再涂脸框会把背景涂没。"""
+    points = np.zeros((68, 2), dtype=np.float64)
+    points[:, 0] = 50.0
+    points[:, 1] = 40.0
+    points[list(range(17, 27)), 0] = np.linspace(30, 70, 10)
+    points[list(range(17, 27)), 1] = 30.0
+    points[list(range(36, 48)), 1] = 42.0
+    points[[2, 3, 4, 31, 48]] = [[20, 55], [28, 58], [24, 66], [36, 52], [32, 64]]
+    points[[12, 13, 14, 35, 54]] = [[80, 55], [72, 58], [76, 66], [64, 52], [68, 64]]
+    points[list(range(0, 17)), 0] = np.linspace(18, 82, 17)
+    points[list(range(0, 17)), 1] = 70.0
+    forehead, cheek, background = masks_from_landmarks(points, 120, 160)
+    assert forehead.any() and cheek.any()
+    assert float(background.mean()) > 0.02
+
+
 def run_self_check():
     _assert_rotation_switch()
+    _assert_face_box_leaves_background()
     cfg = _cfg()
     band = (cfg["band_lo"], cfg["band_hi"])
     frames, contact = _paint()

@@ -82,9 +82,10 @@ def masks_from_landmarks(points, height, width):
     fx1 = float(face[:, 0].max()) + 0.05 * face_w
     fy0 = float(min(face[:, 1].min(), brows[:, 1].min())) - span
     fy1 = float(pts[:, 1].max()) + 0.05 * face_w
-    outside = np.ones((height, width), dtype=bool)
-    _fill_box(outside, fx0, fy0, fx1, fy1)
-    outside = ~outside
+    # 先画脸框，再取反。全 1 再涂脸框等于没涂，取反后背景会整幅为空。
+    face_box = np.zeros((height, width), dtype=bool)
+    _fill_box(face_box, fx0, fy0, fx1, fy1)
+    outside = ~face_box
     skin = forehead | cheek
     background = outside & ~skin
     cheek &= ~forehead
