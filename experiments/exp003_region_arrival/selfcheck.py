@@ -1,0 +1,157 @@
+"""代码自检用的构造片段。读回来的毫秒是放进去的延迟，不是受试者测量。"""
+
+import numpy as np
+
+from fit import fit_green_weights, fit_shared_fir
+from rois import fixed_masks, region_rgb
+from signals import bandpass, beat_delays, delays_agree, measure_projection, peak_times, rotation_decision
+
+
+def _paint(fs=30, seconds=20, forehead_lag=0.1, contact_lag=0.2, pulse_on_background=False):
+    count = int(fs * seconds)
+    height = width = 48
+    time = np.arange(count, dtype=np.float64) / fs
+    pulse = np.sin(2.0 * np.pi * 1.2 * time)
+    pulse_forehead = np.sin(2.0 * np.pi * 1.2 * (time - forehead_lag))
+    contact = np.sin(2.0 * np.pi * 1.2 * (time - contact_lag))
+    chroma = np.sin(2.0 * np.pi * 1.7 * time)
+    flicker = np.sin(2.0 * np.pi * 2.3 * time)
+
+    forehead, cheek, background = fixed_masks(height, width)
+    frames = np.empty((count, height, width, 3), dtype=np.float64)
+    frames[:] = np.array([118.0, 118.0, 118.0])
+    frames[:, forehead | cheek] = np.array([150.0, 96.0, 82.0])
+
+    def add(mask, pulse_series, chroma_gain, flicker_gain):
+        wave = np.stack(
+            [
+                2.0 * pulse_series + 7.0 * flicker_gain * flicker,
+                14.0 * pulse_series + 9.0 * chroma_gain * chroma + 7.0 * flicker_gain * flicker,
+                1.0 * pulse_series + 7.0 * flicker_gain * flicker,
+            ],
+            axis=1,
+        )
+        frames[:, mask] += wave[:, None, :]
+
+    add(forehead, pulse_forehead, 1.0, 1.0)
+    add(cheek, pulse, 1.0, 1.0)
+    background_pulse = pulse if pulse_on_background else np.zeros_like(pulse)
+    add(background, background_pulse, 2.0, 2.0)
+    return np.clip(frames, 0, 255), contact
+
+
+def _cfg():
+    return {
+        "band_lo": 0.7,
+        "band_hi": 3.0,
+        "peak_match_hz": 0.15,
+        "stable_std_ms": 40,
+        "agree_ms": 40,
+        "match_rate_min": 0.6,
+        "min_beats": 3,
+        "background_min_fraction": 0.02,
+    }
+
+
+def _assert_rotation_switch():
+    assert rotation_decision(12.0, 8.0, enabled=False)["status"] == "switch_off"
+    assert rotation_decision(12.0, None, enabled=True)["status"] == "not_collected"
+    flipped = rotation_decision(20.0, -15.0, enabled=True)
+    assert flipped["status"] == "flipped_discarded" and flipped["accepted_ms"] is None
+    kept = rotation_decision(20.0, 10.0, enabled=True)
+    assert kept["status"] == "kept"
+    assert abs(kept["accepted_ms"] - 15.0) < 1e-6
+    assert abs(kept["flipped_ms"] - 5.0) < 1e-6
+
+
+def _pair_delay_ms(fore, cheek, contact, fs, frequency):
+    period = 1.0 / frequency
+    narrow_f = bandpass(fore, fs, frequency - 0.1, frequency + 0.1)
+    narrow_c = bandpass(cheek, fs, frequency - 0.1, frequency + 0.1)
+    contact_n = bandpass(contact, fs, 0.7, 3.0)
+    delays, match_rate, _, _ = beat_delays(
+        peak_times(narrow_f, fs, 0.45 * period),
+        peak_times(narrow_c, fs, 0.45 * period),
+        peak_times(contact_n, fs, 0.45 * period),
+        period,
+    )
+    if not delays:
+        return None, match_rate
+    return float(np.median(np.asarray(delays)) * 1000.0), match_rate
+
+
+def run_self_check():
+    _assert_rotation_switch()
+    cfg = _cfg()
+    band = (cfg["band_lo"], cfg["band_hi"])
+    frames, contact = _paint()
+    rgb_f, rgb_c, rgb_b, fraction = region_rgb(frames)
+    assert fraction >= 0.02
+
+    pos = measure_projection(rgb_f, rgb_c, rgb_b, contact, 30.0, "pos", cfg, fraction)
+    luma = measure_projection(rgb_f, rgb_c, rgb_b, contact, 30.0, "luma", cfg, fraction)
+    problems = []
+    for name, result in (("pos", pos), ("luma", luma)):
+        if not result["accepted"]:
+            problems.append(f"{name} 未接受: {result['reason']} veto={result['vetoed_hz']}")
+            continue
+        if abs(result["frequency_hz"] - 1.2) > 0.12:
+            problems.append(f"{name} 频率 {result['frequency_hz']}")
+        if abs(result["delay_ms"] - 100.0) > 40.0:
+            problems.append(f"{name} 延迟 {result['delay_ms']}")
+        if result["contact_match_rate"] < 0.8:
+            problems.append(f"{name} 接触式匹配 {result['contact_match_rate']}")
+    if not any(abs(hz - 1.7) <= 0.12 for hz in pos["vetoed_hz"]):
+        problems.append(f"绿通道组合没有否决背景里的 1.7 Hz: {pos['vetoed_hz']}")
+    if not any(abs(hz - 2.3) <= 0.12 for hz in luma["vetoed_hz"]):
+        problems.append(f"亮度没有否决背景里的 2.3 Hz: {luma['vetoed_hz']}")
+    if pos["accepted"] and luma["accepted"] and not delays_agree(pos["delay_ms"], luma["delay_ms"], 40):
+        problems.append(f"两种延迟不一致 {pos['delay_ms']} {luma['delay_ms']}")
+
+    leaked_frames, leaked_contact = _paint(pulse_on_background=True)
+    leak_f, leak_c, leak_b, leak_fraction = region_rgb(leaked_frames)
+    leaked = measure_projection(leak_f, leak_c, leak_b, leaked_contact, 30.0, "luma", cfg, leak_fraction)
+    if leaked["accepted"] and leaked["frequency_hz"] is not None and abs(leaked["frequency_hz"] - 1.2) <= 0.12:
+        problems.append("背景里也有的 1.2 Hz 仍被留下")
+
+    weights, loss_before, loss_after = fit_green_weights(
+        [(rgb_f, rgb_c, contact, 30.0)], steps=40, lr=0.4, band=band
+    )
+    if not (weights[1] > weights[0] and weights[1] > weights[2]):
+        problems.append(f"拟合后绿通道不再主导: {weights.tolist()}")
+    if loss_after > loss_before + 1e-6:
+        problems.append(f"相关损失上升 {loss_before} -> {loss_after}")
+    fitted = measure_projection(rgb_f, rgb_c, rgb_b, contact, 30.0, weights, cfg, fraction)
+    if not fitted["accepted"] or abs(fitted["delay_ms"] - 100.0) > 40.0:
+        problems.append(f"拟合投影把延迟改掉了: reason={fitted['reason']} delay={fitted['delay_ms']}")
+
+    coeff, pearson_before, pearson_after, fir_f, fir_c = fit_shared_fir(
+        rgb_f, rgb_c, contact, 30.0, weights, taps=5, band=band
+    )
+    fir_delay, _ = _pair_delay_ms(fir_f, fir_c, contact, 30.0, 1.2)
+    if fir_delay is None or abs(fir_delay - 100.0) > 50.0:
+        problems.append(f"共享 FIR 后延迟异常: {fir_delay}")
+
+    no_pair = rotation_decision(pos.get("delay_ms"), None, enabled=True)
+    if no_pair["status"] != "not_collected":
+        problems.append(str(no_pair))
+    if problems:
+        raise AssertionError(" ; ".join(problems))
+    return {
+        "status": "code_self_check_passed",
+        "planted_forehead_minus_cheek_ms": 100.0,
+        "note": "构造信号上的读数只说明规则和拟合入口能跑，不是数据集指标。",
+        "pos_delay_ms": pos["delay_ms"],
+        "luma_delay_ms": luma["delay_ms"],
+        "fit_delay_ms": fitted["delay_ms"],
+        "fit_loss_before": loss_before,
+        "fit_loss_after": loss_after,
+        "fir_pearson_before": pearson_before,
+        "fir_pearson_after": pearson_after,
+        "fir_delay_ms": fir_delay,
+        "fir_taps": [round(float(item), 4) for item in coeff],
+        "rotation_without_pair": no_pair["status"],
+        "pos_vetoed_hz": pos["vetoed_hz"],
+        "luma_vetoed_hz": luma["vetoed_hz"],
+        "leaked_pulse_accepted": bool(leaked["accepted"] and leaked["frequency_hz"] and abs(leaked["frequency_hz"] - 1.2) <= 0.12),
+    }
