@@ -38,10 +38,10 @@ DELAYS_MS = np.array([-26.0, -20.0, -14.0, -10.0, 10.0, 14.0, 20.0, 26.0])
 CFG = load_config(EXP3 / "config.yaml")
 FACE_MODEL = r"C:\Users\max\work\models\face_detection_yunet_2023mar.onnx"
 CLIP_LIST = [
-    {"dataset": "PURE", "path": r"F:\datasets\PURE\01-01.zip", "start": 0, "tier": "indoor_debug"},
-    {"dataset": "PURE", "path": r"F:\datasets\PURE\02-01.zip", "start": 0, "tier": "indoor_debug"},
-    {"dataset": "UBFC", "path": r"F:\datasets\ubfc_h5\1.h5", "start": 0, "tier": "indoor_debug"},
-    {"dataset": "UBFC", "path": r"F:\datasets\ubfc_h5\3.h5", "start": 0, "tier": "indoor_debug"},
+    {"dataset": "PURE", "path": r"E:\datasets\PURE\01-01.zip", "start": 0, "tier": "indoor_debug"},
+    {"dataset": "PURE", "path": r"E:\datasets\PURE\02-01.zip", "start": 0, "tier": "indoor_debug"},
+    {"dataset": "UBFC", "path": r"E:\datasets\ubfc_h5\1.h5", "start": 0, "tier": "indoor_debug"},
+    {"dataset": "UBFC", "path": r"E:\datasets\ubfc_h5\3.h5", "start": 0, "tier": "indoor_debug"},
     {"dataset": "MMPD", "path": r"F:\datasets\MMPDMamba\data\MMPD\subject1\p1_0.mat", "start": 0, "tier": "mmpd_stationary"},
     {"dataset": "MMPD", "path": r"F:\datasets\MMPDMamba\data\MMPD\subject2\p2_0.mat", "start": 0, "tier": "mmpd_stationary"},
     {"dataset": "MMPD", "path": r"F:\datasets\MMPDMamba\data\MMPD\subject1\p1_3.mat", "start": 0, "tier": "mmpd_walking"},

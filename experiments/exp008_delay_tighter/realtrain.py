@@ -32,8 +32,8 @@ from select import project_named  # noqa: E402
 
 KINDS = ("luma", "green", "pos", "chrom")
 HOLDOUT_STEMS = {"01-01", "02-01", "1", "3", "p1_0", "p2_0", "p1_3", "p2_3"}
-PURE_ROOT = Path(r"F:\datasets\PURE")
-UBFC_ROOT = Path(r"F:\datasets\ubfc_h5")
+PURE_ROOT = Path(r"E:\datasets\PURE")
+UBFC_ROOT = Path(r"E:\datasets\ubfc_h5")
 MMPD_ROOT = Path(r"F:\datasets\MMPDMamba\data\MMPD")
 FACE_MODEL = r"C:\Users\max\work\models\face_detection_yunet_2023mar.onnx"
 CACHE = HERE / "outputs" / "train_cache"
@@ -577,10 +577,25 @@ def train_logits(samples, steps=STEPS, batch=BATCH, seed=0):
     return best, history
 
 
+def _present_datasets():
+    present = set()
+    if PURE_ROOT.exists():
+        present.add("PURE")
+    if UBFC_ROOT.exists():
+        present.add("UBFC")
+    if MMPD_ROOT.exists():
+        present.add("MMPD")
+    return present
+
+
 def train_all(steps=STEPS):
+    present = _present_datasets()
     grouped = _load_samples()
     trained = {}
     for dataset, samples in grouped.items():
+        if dataset not in present:
+            print(f"dataset {dataset} skipped, root missing, cached usable {len(samples)}", flush=True)
+            continue
         print(f"dataset {dataset} usable {len(samples)}", flush=True)
         logits, history = train_logits(samples, steps=steps, seed={"PURE": 1, "UBFC": 2, "MMPD": 3}[dataset])
         trained[dataset] = {
