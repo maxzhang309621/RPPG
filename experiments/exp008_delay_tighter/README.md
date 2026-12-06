@@ -8,8 +8,10 @@
 
 训练不用构造画面的 30 步。验证段不进训练：原来的 8 段，加上按场景均匀抽出的段。PURE 六种会话活动各 2 段，UBFC 按受试者均匀，MMPD 每种光线和动作各 2 段。损失是延迟分布的交叉熵，中心是该片段的窗内时延，不是 0。每个数据集学一组投影混合权重。推理只用这组权重，覆盖全部验证段，不再挑波形。
 
+训练在 conda 环境 gs310 里用 PyTorch 跑，解释器是 `C:\Users\max\.conda\envs\gs310\python.exe`。不要用 Anaconda base。已有的 `outputs/train_cache` 不重抽。
+
 ```text
-python experiments/exp008_delay_tighter/run.py
+python experiments/exp008_delay_tighter/torchtrain.py
 ```
 
 自检：放入 15 ms，注意力时延和清理后峰时延都要在 10–20 ms。背景里再加入 1.2 Hz 时，这一格要比没有加入时更轻，但增强波形上的脉搏峰还在。

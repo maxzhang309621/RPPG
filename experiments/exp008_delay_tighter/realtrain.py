@@ -6,6 +6,7 @@
 """
 
 import gc
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -28,10 +29,56 @@ from network import (  # noqa: E402
     parabolic_delay_ms,
     prepare,
 )
-from select import project_named  # noqa: E402
+_select_spec = importlib.util.spec_from_file_location("exp008_wave_select", HERE / "select.py")
+_select_mod = importlib.util.module_from_spec(_select_spec)
+_select_spec.loader.exec_module(_select_mod)
+project_named = _select_mod.project_named
 
 KINDS = ("luma", "green", "pos", "chrom")
 HOLDOUT_STEMS = {"01-01", "02-01", "1", "3", "p1_0", "p2_0", "p1_3", "p2_3"}
+# 盘上没有 mat 时仍要挡住这些验证段。清单来自光线×动作各 2 段的那一次均匀抽取。
+FROZEN_MMPD = (
+    ("p1_9", "1", "Incandescent / Rotation"),
+    ("p17_9", "17", "Incandescent / Rotation"),
+    ("p2_8", "2", "Incandescent / Stationary"),
+    ("p18_8", "18", "Incandescent / Stationary"),
+    ("p3_12", "3", "Incandescent / Stationary (after exercise)"),
+    ("p19_12", "19", "Incandescent / Stationary (after exercise)"),
+    ("p4_10", "4", "Incandescent / Talking"),
+    ("p20_10", "20", "Incandescent / Talking"),
+    ("p5_11", "5", "Incandescent / Walking"),
+    ("p21_11", "21", "Incandescent / Walking"),
+    ("p6_5", "6", "LED-high / Rotation"),
+    ("p22_5", "22", "LED-high / Rotation"),
+    ("p7_4", "7", "LED-high / Stationary"),
+    ("p23_4", "23", "LED-high / Stationary"),
+    ("p8_13", "8", "LED-high / Stationary (after exercise)"),
+    ("p24_13", "24", "LED-high / Stationary (after exercise)"),
+    ("p9_6", "9", "LED-high / Talking"),
+    ("p25_6", "25", "LED-high / Talking"),
+    ("p10_7", "10", "LED-high / Walking"),
+    ("p26_7", "26", "LED-high / Walking"),
+    ("p11_1", "11", "LED-low / Rotation"),
+    ("p27_1", "27", "LED-low / Rotation"),
+    ("p1_0", "1", "LED-low / Stationary"),
+    ("p2_0", "2", "LED-low / Stationary"),
+    ("p13_14", "13", "LED-low / Stationary (after exercise)"),
+    ("p29_14", "29", "LED-low / Stationary (after exercise)"),
+    ("p14_2", "14", "LED-low / Talking"),
+    ("p30_2", "30", "LED-low / Talking"),
+    ("p1_3", "1", "LED-low / Walking"),
+    ("p2_3", "2", "LED-low / Walking"),
+    ("p16_17", "16", "Nature / Rotation"),
+    ("p32_17", "32", "Nature / Rotation"),
+    ("p17_16", "17", "Nature / Stationary"),
+    ("p33_16", "33", "Nature / Stationary"),
+    ("p18_15", "18", "Nature / Stationary (after exercise)"),
+    ("p1_15", "1", "Nature / Stationary (after exercise)"),
+    ("p19_18", "19", "Nature / Talking"),
+    ("p2_18", "2", "Nature / Talking"),
+    ("p20_19", "20", "Nature / Walking"),
+    ("p3_19", "3", "Nature / Walking"),
+)
 PURE_ROOT = Path(r"E:\datasets\PURE")
 UBFC_ROOT = Path(r"E:\datasets\ubfc_h5")
 MMPD_ROOT = Path(r"F:\datasets\MMPDMamba\data\MMPD")
@@ -184,6 +231,21 @@ def validation_plan():
                     "path": str(path),
                     "subject": subject,
                     "scene": f"{light} / {motion}",
+                    "activity": motion,
+                    "light": light,
+                    "motion": motion,
+                }
+            )
+    if not scenes:
+        for stem, subject, scene in FROZEN_MMPD:
+            light, motion = [part.strip() for part in scene.split("/", 1)]
+            plan.append(
+                {
+                    "dataset": "MMPD",
+                    "stem": stem,
+                    "path": str(MMPD_ROOT / f"subject{int(subject)}" / f"{stem}.mat"),
+                    "subject": subject,
+                    "scene": scene,
                     "activity": motion,
                     "light": light,
                     "motion": motion,
@@ -486,6 +548,8 @@ def _load_samples():
         if not folder.exists():
             continue
         banned = {item["stem"] for item in validation_plan() if item["dataset"] == dataset}
+        if dataset == "MMPD":
+            banned.update(stem for stem, _subject, _scene in FROZEN_MMPD)
         for path in sorted(folder.glob("*.npz")):
             if path.stem in banned:
                 continue
