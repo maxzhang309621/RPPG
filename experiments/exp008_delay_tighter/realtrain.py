@@ -216,16 +216,55 @@ def train_specs():
     return specs
 
 
+_GUIDE = None
+_STRIDE = 1
+
+
+def _shared_guide():
+    global _GUIDE
+    if _GUIDE is None:
+        from sources import _FaceGuide
+
+        _GUIDE = _FaceGuide(FACE_MODEL)
+    return _GUIDE
+
+
+def _detect_frames(frames):
+    """同一个检测器反复用，避免每段都新建一份 YuNet。"""
+    guide = _shared_guide()
+    count = len(frames)
+    output = np.empty((count, 68, 2), dtype=np.float64)
+    output[:] = np.nan
+    hits = 0
+    last = None
+    for index in range(count):
+        found = guide.landmarks(frames[index])
+        if found is None:
+            if last is not None:
+                output[index] = last
+            continue
+        hits += 1
+        last = found
+        output[index] = found
+    if hits == 0:
+        return None, 0.0
+    valid = np.isfinite(output[:, 0, 0])
+    first = int(np.argmax(valid))
+    output[:first] = output[first]
+    return output, hits / float(count)
+
+
 def _install_landmark_stride(stride):
     import sources
 
+    global _STRIDE
+    _STRIDE = max(int(stride), 1)
     original = sources.landmarks_for_frames
 
     def wrapped(frames, model_path):
         count = len(frames)
-        indexes = list(range(0, count, max(int(stride), 1)))
-        subset = frames[indexes]
-        landmarks, rate = original(subset, model_path)
+        indexes = list(range(0, count, _STRIDE))
+        landmarks, rate = _detect_frames(frames[indexes])
         if landmarks is None:
             return None, 0.0
         output = np.empty((count, landmarks.shape[1], landmarks.shape[2]), dtype=np.float64)
@@ -239,6 +278,8 @@ def _install_landmark_stride(stride):
 
 
 def _restore_landmarks(original, sources):
+    global _STRIDE
+    _STRIDE = 1
     sources.landmarks_for_frames = original
 
 
@@ -291,11 +332,22 @@ def _uint8_frames(video, count):
 
 def _rgb_from_frames(frames, bvp, fs):
     from rois import region_rgb
-    from sources import landmarks_for_frames
 
-    landmarks, rate = landmarks_for_frames(frames, FACE_MODEL)
-    if landmarks is None:
-        raise RuntimeError("没有检测到脸")
+    if _STRIDE > 1:
+        count = len(frames)
+        indexes = list(range(0, count, _STRIDE))
+        landmarks, rate = _detect_frames(frames[indexes])
+        if landmarks is None:
+            raise RuntimeError("没有检测到脸")
+        full = np.empty((count, landmarks.shape[1], landmarks.shape[2]), dtype=np.float64)
+        for position, index in enumerate(indexes):
+            end = indexes[position + 1] if position + 1 < len(indexes) else count
+            full[index:end] = landmarks[position]
+        landmarks = full
+    else:
+        landmarks, rate = _detect_frames(frames)
+        if landmarks is None:
+            raise RuntimeError("没有检测到脸")
     rgb_f, rgb_c, rgb_b, _ = region_rgb(frames, landmarks)
     del frames, landmarks
     gc.collect()
@@ -594,16 +646,62 @@ def infer_rgb(rgb_f, rgb_c, rgb_b, contact, fs, logits):
     }
 
 
+def write_remaining():
+    """把还没有缓存的训练片段写成清单。验证段不在这份清单里。"""
+    lines = []
+    for spec in train_specs():
+        if _cache_path(spec).exists():
+            continue
+        lines.append(f"{spec['dataset']}\t{spec['stem']}\t{spec['path']}")
+    destination = CACHE.parent / "remaining_train.txt"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    print(len(lines), flush=True)
+    return len(lines)
+
+
+def extract_batch(start, count):
+    """新进程里只抽一小批，避免读了几十段大视频之后文件句柄或内存出错。"""
+    listing = CACHE.parent / "remaining_train.txt"
+    lines = [line for line in listing.read_text(encoding="utf-8").splitlines() if line.strip()]
+    batch = lines[int(start) : int(start) + int(count)]
+    original, sources = _install_landmark_stride(LANDMARK_STRIDE)
+    try:
+        for line in batch:
+            dataset, stem, file_path = line.split("\t", 2)
+            spec = {"dataset": dataset, "stem": stem, "path": Path(file_path)}
+            if _cache_path(spec).exists():
+                print("cached", dataset, stem, flush=True)
+                continue
+            try:
+                status = extract_spec(spec)
+                print(status, dataset, stem, flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print(f"extract fail {dataset} {stem}: {type(exc).__name__}: {exc}", flush=True)
+                if "Errno 22" in str(exc):
+                    print("STOP_BATCH", flush=True)
+                    break
+    finally:
+        _restore_landmarks(original, sources)
+    print("BATCH_DONE", flush=True)
+
+
 def _main():
     command = sys.argv[1] if len(sys.argv) > 1 else "extract"
     if command == "extract":
         print(extract_all(), flush=True)
         return
+    if command == "remaining":
+        write_remaining()
+        return
+    if command == "batch":
+        extract_batch(int(sys.argv[2]), int(sys.argv[3]))
+        return
     if command == "train":
         trained = train_all()
         for dataset, item in trained.items():
             weights = ", ".join(f"{kind}={weight:.3f}" for kind, weight in zip(KINDS, item["weights"]))
-            print(dataset, "n", item["n_usable"], weights, flush=True)
+            print(dataset, "n", item["n_usable"], "steps", item["steps"], weights, flush=True)
         return
     raise SystemExit(f"未知命令 {command}")
 
