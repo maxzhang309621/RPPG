@@ -686,10 +686,7 @@ def extract_batch(count):
                 print(status, spec["dataset"], spec["stem"], flush=True)
             except Exception as exc:  # noqa: BLE001
                 print(f"extract fail {spec['dataset']} {spec['stem']}: {type(exc).__name__}: {exc}", flush=True)
-                if index == 0:
-                    _cache_path(spec).with_suffix(".fail").write_text(str(exc), encoding="utf-8")
                 if "Errno 22" in str(exc):
-                    stopped = True
                     print("STOP_BATCH", flush=True)
                     break
     finally:

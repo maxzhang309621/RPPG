@@ -483,6 +483,11 @@ def main():
         "validation_plan": plan,
         "clips": [],
     }
+    np.savez(out_dir / "logits.npz", **{dataset: item["logits"] for dataset, item in trained.items()})
+    if len(sys.argv) > 1 and sys.argv[1] == "train-only":
+        (out_dir / "run.json").write_text(json.dumps(_jsonable(payload), ensure_ascii=False, indent=2), encoding="utf-8")
+        print("TRAIN_ONLY_DONE", flush=True)
+        return 0
     trace_dir = HERE.parent / "exp007_delay_refine" / "outputs" / "traces"
     for item in plan:
         print(f"infer {item['dataset']} {item['scene']} {item['stem']}", flush=True)
@@ -560,5 +565,96 @@ def main():
     return 0
 
 
+def infer_slice(start, count):
+    """单独进程推理一小段验证清单，避免连续打开太多 MMPD 视频。"""
+    _keep_awake()
+    out_dir = HERE / "outputs"
+    packed = np.load(out_dir / "logits.npz")
+    logits = {key: np.asarray(packed[key], dtype=np.float64) for key in packed.files}
+    plan = validation_plan()
+    trace_dir = HERE.parent / "exp007_delay_refine" / "outputs" / "traces"
+    rows = []
+    for item in plan[int(start) : int(start) + int(count)]:
+        print(f"infer {item['dataset']} {item['scene']} {item['stem']}", flush=True)
+        try:
+            stem = item["stem"]
+            cached = trace_dir / f"{stem}.npz"
+            original = stem in {"01-01", "02-01", "1", "3", "p1_0", "p2_0", "p1_3", "p2_3"}
+            if original and cached.exists():
+                stored = np.load(cached)
+                rgb_f, rgb_c, rgb_b = stored["rgb_f"], stored["rgb_c"], stored["rgb_b"]
+                contact = stored["bvp"]
+                fs = float(stored["fs"])
+                clip_id = f"{item['dataset']}_{stem}_f0"
+                face_rate = 1.0
+            else:
+                rgb_f, rgb_c, rgb_b, contact, fs, face_rate = load_infer_arrays(item)
+                clip_id = f"{item['dataset']}_{stem}_f0"
+            network = infer_rgb(rgb_f, rgb_c, rgb_b, contact, fs, logits[item["dataset"]])
+            errors = _clip_errors(network, network.get("delay_ms"))
+            measured = {
+                "clip_id": clip_id,
+                "dataset": item["dataset"],
+                "scene": item["scene"],
+                "subject": item["subject"],
+                "light": item["light"],
+                "motion": item["motion"],
+                "path": item["path"],
+                "stem": stem,
+                "start_frame": 0,
+                "fs": fs,
+                "face_detect_rate": face_rate,
+                "rotation_control": "not_collected",
+                "weights": network["weights"].tolist(),
+                **errors,
+            }
+        except Exception as exc:  # noqa: BLE001
+            measured = {
+                "path": item["path"],
+                "dataset": item["dataset"],
+                "scene": item["scene"],
+                "stem": item["stem"],
+                "error": f"{type(exc).__name__}: {exc}",
+                "passed": False,
+            }
+        rows.append(measured)
+        brief = {key: measured.get(key) for key in ("stem", "scene", "post_error_bpm", "delay_ms", "under_1bpm", "error")}
+        print(json.dumps(_jsonable(brief), ensure_ascii=False), flush=True)
+    part_dir = out_dir / "infer_parts"
+    part_dir.mkdir(parents=True, exist_ok=True)
+    (part_dir / f"{int(start):03d}.json").write_text(json.dumps(_jsonable(rows), ensure_ascii=False, indent=2), encoding="utf-8")
+    print("INFER_SLICE_DONE", start, flush=True)
+    return 0
+
+
+def merge_results():
+    out_dir = HERE / "outputs"
+    payload = json.loads((out_dir / "run.json").read_text(encoding="utf-8"))
+    rows = []
+    for path in sorted((out_dir / "infer_parts").glob("*.json")):
+        rows.extend(json.loads(path.read_text(encoding="utf-8")))
+    payload["clips"] = rows
+    passed = [item.get("clip_id") for item in rows if item.get("passed")]
+    clean = [item for item in rows if item.get("dataset") in ("PURE", "UBFC", "UBFC-rPPG")]
+    clean_under = [item.get("clip_id") for item in clean if item.get("under_1bpm") and item.get("attention_matches_delay")]
+    by_scene = {}
+    for item in rows:
+        if item.get("dataset") != "MMPD":
+            continue
+        by_scene.setdefault(item.get("scene") or "unknown", []).append(item.get("post_error_bpm"))
+    payload["n_passed"] = len(passed)
+    payload["passed_clips"] = passed
+    payload["clean_under_1bpm"] = clean_under
+    payload["clean_all_under_1bpm"] = len(clean) > 0 and len(clean_under) == len(clean)
+    payload["mmpd_by_scene"] = by_scene
+    (out_dir / "run.json").write_text(json.dumps(_jsonable(payload), ensure_ascii=False, indent=2), encoding="utf-8")
+    print("under_1bpm", clean_under, "all_clean", payload["clean_all_under_1bpm"], "n", len(rows), flush=True)
+    return 0
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "infer":
+        sys.exit(infer_slice(int(sys.argv[2]), int(sys.argv[3])))
+    if len(sys.argv) > 1 and sys.argv[1] == "merge":
+        sys.exit(merge_results())
     sys.exit(main())
