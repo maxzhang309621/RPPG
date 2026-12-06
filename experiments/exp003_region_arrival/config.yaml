@@ -1,0 +1,18 @@
+# 前额相对脸颊的峰到达时间差。验收量是毫秒，不是心率。
+experiment: exp003_region_arrival
+band_lo: 0.7
+band_hi: 3.0
+peak_match_hz: 0.15
+stable_std_ms: 40
+agree_ms: 40
+match_rate_min: 0.6
+min_beats: 3
+window_sec: 10
+step_sec: 5
+# 手机转 90 度是采集协议。没有成对片段时记 not_collected，不旋转图像冒充。
+rotation_control: true
+fir_taps: 5
+fit_steps: 80
+fit_lr: 0.4
+seed: 0
+background_min_fraction: 0.02
