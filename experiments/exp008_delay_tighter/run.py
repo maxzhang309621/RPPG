@@ -320,25 +320,6 @@ def _jsonable(value):
     return value
 
 
-def load_validation_clip(item):
-    """验证段从第 0 帧取 15 秒。MMPD 不按 LED-low 或步行挡掉。"""
-    from sources import close_mmpd, open_mmpd, read_pure, read_ubfc, slice_mmpd
-
-    path = Path(item["path"])
-    if not path.exists():
-        raise FileNotFoundError(str(path))
-    frames_n = int(round(15.0 * FS))
-    if item["dataset"] == "PURE":
-        return read_pure(path, 0, frames_n, FACE_MODEL, "validation")
-    if item["dataset"] == "UBFC":
-        return read_ubfc(path, 0, frames_n, FACE_MODEL, "validation")
-    bundle = open_mmpd(path)
-    subject = "".join(char for char in path.parent.name if char.isdigit())
-    clip = slice_mmpd(bundle, 0, frames_n, FACE_MODEL, "validation", subject)
-    close_mmpd(bundle)
-    return clip
-
-
 def load_clip_record(spec):
     from sources import close_mmpd, open_mmpd, read_pure, read_ubfc, slice_mmpd
 
