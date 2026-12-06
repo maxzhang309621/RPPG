@@ -4,10 +4,19 @@ import numpy as np
 
 from fit import fit_green_weights, fit_shared_fir
 from rois import fixed_masks, masks_from_landmarks, region_rgb
-from signals import bandpass, beat_delays, delays_agree, measure_projection, peak_times, rotation_decision
+from signals import (
+    bandpass,
+    beat_delays,
+    delays_agree,
+    estimate_lag_sec,
+    measure_projection,
+    peak_times,
+    pearson,
+    rotation_decision,
+)
 
 
-def _paint(fs=30, seconds=20, forehead_lag=0.1, contact_lag=0.2, pulse_on_background=False):
+def _paint(fs=30, seconds=20, forehead_lag=0.015, contact_lag=0.2, pulse_on_background=False):
     count = int(fs * seconds)
     height = width = 48
     time = np.arange(count, dtype=np.float64) / fs
@@ -64,17 +73,22 @@ def _assert_rotation_switch():
     assert abs(kept["flipped_ms"] - 5.0) < 1e-6
 
 
+def _readback_ok(delay_ms):
+    return delay_ms is not None and 10.0 <= float(delay_ms) <= 20.0
+
+
 def _pair_delay_ms(fore, cheek, contact, fs, frequency):
-    period = 1.0 / frequency
-    narrow_f = bandpass(fore, fs, frequency - 0.1, frequency + 0.1)
-    narrow_c = bandpass(cheek, fs, frequency - 0.1, frequency + 0.1)
-    contact_n = bandpass(contact, fs, 0.7, 3.0)
-    delays, match_rate, _, _ = beat_delays(
-        peak_times(narrow_f, fs, 0.45 * period),
-        peak_times(narrow_c, fs, 0.45 * period),
-        peak_times(contact_n, fs, 0.45 * period),
-        period,
-    )
+    fore_b = bandpass(fore, fs, 0.7, 3.0)
+    cheek_b = bandpass(cheek, fs, 0.7, 3.0)
+    contact_b = bandpass(contact, fs, 0.7, 3.0)
+    if pearson(fore_b, contact_b) < 0.0:
+        fore_b = -fore_b
+        cheek_b = -cheek_b
+    if pearson(cheek_b, contact_b) < 0.0:
+        return None, None
+    lag_sec = estimate_lag_sec(fore_b, contact_b, fs, max_lag_sec=0.4)
+    contact_times = peak_times(contact_b, fs, 0.45 / frequency)
+    delays, match_rate, _, _ = beat_delays(fore_b, cheek_b, contact_times, fs, lag_sec)
     if not delays:
         return None, match_rate
     return float(np.median(np.asarray(delays)) * 1000.0), match_rate
@@ -115,7 +129,7 @@ def run_self_check():
             continue
         if abs(result["frequency_hz"] - 1.2) > 0.12:
             problems.append(f"{name} 频率 {result['frequency_hz']}")
-        if abs(result["delay_ms"] - 100.0) > 40.0:
+        if not _readback_ok(result["delay_ms"]):
             problems.append(f"{name} 延迟 {result['delay_ms']}")
         if result["contact_match_rate"] < 0.8:
             problems.append(f"{name} 接触式匹配 {result['contact_match_rate']}")
@@ -140,14 +154,14 @@ def run_self_check():
     if loss_after > loss_before + 1e-6:
         problems.append(f"相关损失上升 {loss_before} -> {loss_after}")
     fitted = measure_projection(rgb_f, rgb_c, rgb_b, contact, 30.0, weights, cfg, fraction)
-    if not fitted["accepted"] or abs(fitted["delay_ms"] - 100.0) > 40.0:
+    if not fitted["accepted"] or not _readback_ok(fitted["delay_ms"]):
         problems.append(f"拟合投影把延迟改掉了: reason={fitted['reason']} delay={fitted['delay_ms']}")
 
     coeff, pearson_before, pearson_after, fir_f, fir_c = fit_shared_fir(
         rgb_f, rgb_c, contact, 30.0, weights, taps=5, band=band
     )
     fir_delay, _ = _pair_delay_ms(fir_f, fir_c, contact, 30.0, 1.2)
-    if fir_delay is None or abs(fir_delay - 100.0) > 50.0:
+    if not _readback_ok(fir_delay):
         problems.append(f"共享 FIR 后延迟异常: {fir_delay}")
 
     no_pair = rotation_decision(pos.get("delay_ms"), None, enabled=True)
@@ -157,7 +171,7 @@ def run_self_check():
         raise AssertionError(" ; ".join(problems))
     return {
         "status": "code_self_check_passed",
-        "planted_forehead_minus_cheek_ms": 100.0,
+        "planted_forehead_minus_cheek_ms": 15.0,
         "note": "构造信号上的读数只说明规则和拟合入口能跑，不是数据集指标。",
         "pos_delay_ms": pos["delay_ms"],
         "luma_delay_ms": luma["delay_ms"],
