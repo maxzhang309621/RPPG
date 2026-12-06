@@ -27,7 +27,7 @@ from network import (  # noqa: E402
     loss_and_grad,
     prepare,
 )
-from realtrain import count_cache, extract_all, infer_rgb, train_all  # noqa: E402
+from realtrain import count_cache, extract_all, infer_rgb, train_all, validation_plan  # noqa: E402
 from rois import region_rgb  # noqa: E402
 from selfcheck import _paint  # noqa: E402
 from signals import measure_projection, project_regions  # noqa: E402
@@ -320,6 +320,25 @@ def _jsonable(value):
     return value
 
 
+def load_validation_clip(item):
+    """验证段从第 0 帧取 15 秒。MMPD 不按 LED-low 或步行挡掉。"""
+    from sources import close_mmpd, open_mmpd, read_pure, read_ubfc, slice_mmpd
+
+    path = Path(item["path"])
+    if not path.exists():
+        raise FileNotFoundError(str(path))
+    frames_n = int(round(15.0 * FS))
+    if item["dataset"] == "PURE":
+        return read_pure(path, 0, frames_n, FACE_MODEL, "validation")
+    if item["dataset"] == "UBFC":
+        return read_ubfc(path, 0, frames_n, FACE_MODEL, "validation")
+    bundle = open_mmpd(path)
+    subject = "".join(char for char in path.parent.name if char.isdigit())
+    clip = slice_mmpd(bundle, 0, frames_n, FACE_MODEL, "validation", subject)
+    close_mmpd(bundle)
+    return clip
+
+
 def load_clip_record(spec):
     from sources import close_mmpd, open_mmpd, read_pure, read_ubfc, slice_mmpd
 
@@ -451,6 +470,8 @@ def main():
         print(json.dumps(_jsonable({"problems": report["problems"]}), ensure_ascii=False, indent=2), flush=True)
         return 2
     print("self-check passed", flush=True)
+    plan = validation_plan()
+    print(f"validation clips {len(plan)}", flush=True)
     print("extract real clips", flush=True)
     extract_counts = extract_all()
     print("train real clips", flush=True)
@@ -478,36 +499,41 @@ def main():
         "extract": extract_counts,
         "params_delay": {key: value.tolist() for key, value in params.items()},
         "self_check": report,
+        "validation_plan": plan,
         "clips": [],
     }
     trace_dir = HERE.parent / "exp007_delay_refine" / "outputs" / "traces"
-    for spec in CLIP_LIST:
-        print(f"infer {spec['dataset']} {spec['path']}", flush=True)
+    for item in plan:
+        print(f"infer {item['dataset']} {item['scene']} {item['stem']}", flush=True)
         try:
-            stem = Path(spec["path"]).stem
+            stem = item["stem"]
             cached = trace_dir / f"{stem}.npz"
-            if cached.exists():
+            original = stem in {"01-01", "02-01", "1", "3", "p1_0", "p2_0", "p1_3", "p2_3"}
+            if original and cached.exists():
                 packed = np.load(cached)
                 rgb_f, rgb_c, rgb_b = packed["rgb_f"], packed["rgb_c"], packed["rgb_b"]
                 contact = packed["bvp"]
                 fs = float(packed["fs"])
-                clip_id = f"{spec['dataset']}_{stem}_f0"
+                clip_id = f"{item['dataset']}_{stem}_f0"
                 face_rate = 1.0
             else:
-                clip = load_clip_record(spec)
+                clip = load_validation_clip(item)
                 rgb_f, rgb_c, rgb_b, _ = region_rgb(clip["frames"], clip["landmarks"])
                 contact = clip["bvp"]
                 fs = float(clip["fs"])
                 clip_id = clip["clip_id"]
                 face_rate = clip.get("face_detect_rate")
                 del clip
-            network = infer_rgb(rgb_f, rgb_c, rgb_b, contact, fs, trained[spec["dataset"]]["logits"])
+            network = infer_rgb(rgb_f, rgb_c, rgb_b, contact, fs, trained[item["dataset"]]["logits"])
             errors = _clip_errors(network, network.get("delay_ms"))
             measured = {
                 "clip_id": clip_id,
-                "dataset": spec["dataset"],
-                "tier": spec["tier"],
-                "path": spec["path"],
+                "dataset": item["dataset"],
+                "scene": item["scene"],
+                "subject": item["subject"],
+                "light": item["light"],
+                "motion": item["motion"],
+                "path": item["path"],
                 "start_frame": 0,
                 "fs": fs,
                 "face_detect_rate": face_rate,
@@ -516,18 +542,23 @@ def main():
                 **errors,
             }
         except Exception as exc:  # noqa: BLE001
-            measured = {"path": spec["path"], "dataset": spec["dataset"], "error": str(exc), "passed": False}
+            measured = {
+                "path": item["path"],
+                "dataset": item["dataset"],
+                "scene": item["scene"],
+                "stem": item["stem"],
+                "error": str(exc),
+                "passed": False,
+            }
         payload["clips"].append(measured)
         (out_dir / "run.json").write_text(json.dumps(_jsonable(payload), ensure_ascii=False, indent=2), encoding="utf-8")
         brief = {
             key: measured.get(key)
             for key in (
                 "clip_id",
-                "pre_error_bpm",
+                "scene",
                 "post_error_bpm",
                 "delay_ms",
-                "attention_delay_ms",
-                "wave",
                 "under_1bpm",
                 "passed",
                 "error",
@@ -537,10 +568,17 @@ def main():
     passed = [item.get("clip_id") for item in payload["clips"] if item.get("passed")]
     clean = [item for item in payload["clips"] if item.get("dataset") in ("PURE", "UBFC", "UBFC-rPPG")]
     clean_under = [item.get("clip_id") for item in clean if item.get("under_1bpm") and item.get("attention_matches_delay")]
+    by_scene = {}
+    for item in payload["clips"]:
+        if item.get("dataset") != "MMPD":
+            continue
+        scene = item.get("scene") or "unknown"
+        by_scene.setdefault(scene, []).append(item.get("post_error_bpm"))
     payload["n_passed"] = len(passed)
     payload["passed_clips"] = passed
     payload["clean_under_1bpm"] = clean_under
-    payload["clean_all_under_1bpm"] = len(clean) == 4 and len(clean_under) == 4
+    payload["clean_all_under_1bpm"] = len(clean) > 0 and len(clean_under) == len(clean)
+    payload["mmpd_by_scene"] = by_scene
     (out_dir / "run.json").write_text(json.dumps(_jsonable(payload), ensure_ascii=False, indent=2), encoding="utf-8")
     print("under_1bpm", clean_under, "all_clean", payload["clean_all_under_1bpm"], flush=True)
     return 0

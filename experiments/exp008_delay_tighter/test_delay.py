@@ -115,7 +115,27 @@ def test_holdout_clips_are_not_in_the_training_list():
     from realtrain import HOLDOUT_STEMS, _logit_grad, train_specs
 
     stems = {spec["stem"] for spec in train_specs()}
+    from realtrain import validation_plan
+
+    plan = validation_plan()
+    val = {(item["dataset"], item["stem"]) for item in plan}
     assert HOLDOUT_STEMS.isdisjoint(stems)
+    assert val.isdisjoint({(spec["dataset"], spec["stem"]) for spec in train_specs()})
+    assert {("PURE", "01-01"), ("PURE", "02-01"), ("UBFC", "1"), ("UBFC", "3")} <= val
+    assert {("MMPD", "p1_0"), ("MMPD", "p2_0"), ("MMPD", "p1_3"), ("MMPD", "p2_3")} <= val
+    pure_scenes = {item["scene"] for item in plan if item["dataset"] == "PURE"}
+    assert pure_scenes == {
+        "会话01-静坐",
+        "会话02-说话",
+        "会话03-慢速平移",
+        "会话04-快速平移",
+        "会话05-小幅转动",
+        "会话06-中幅转动",
+    }
+    lights = {item["light"] for item in plan if item["dataset"] == "MMPD"}
+    motions = {item["motion"] for item in plan if item["dataset"] == "MMPD"}
+    assert lights == {"LED-low", "LED-high", "Incandescent", "Nature"}
+    assert {"Stationary", "Walking", "Rotation", "Talking", "Stationary (after exercise)"} <= motions
     assert "pure" not in stems
     assert any(spec["dataset"] == "PURE" for spec in train_specs())
     weights = np.array([0.25, 0.25, 0.25, 0.25])

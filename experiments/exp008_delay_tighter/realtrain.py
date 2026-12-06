@@ -40,26 +40,179 @@ CACHE = HERE / "outputs" / "train_cache"
 LANDMARK_STRIDE = 8
 STEPS = 80
 BATCH = 8
+PER_SCENE = 2
+UBFC_SUBJECTS = 8
+# 文件名里的会话号就是 PURE 的六种活动，zip 里没有单独的活动字段。
+PURE_ACTIVITY = {
+    "01": "静坐",
+    "02": "说话",
+    "03": "慢速平移",
+    "04": "快速平移",
+    "05": "小幅转动",
+    "06": "中幅转动",
+}
+_PLAN = None
+
+
+def _linspace_indexes(count, take):
+    """从第一项到最后一项均匀取下标，含两端。"""
+    if take <= 0 or count <= 0:
+        return []
+    if take >= count:
+        return list(range(count))
+    if take == 1:
+        return [0]
+    return [int(index * (count - 1) / (take - 1) + 0.5) for index in range(take)]
+
+
+def _spread_indexes(count, take, shift):
+    """隔开取下标，shift 让不同场景落到不同受试者。"""
+    if take <= 0 or count <= 0:
+        return []
+    if take >= count:
+        return list(range(count))
+    chosen = []
+    used = set()
+    for step in range(take):
+        index = int((shift + step * count / take) % count)
+        guard = 0
+        while index in used and guard < count:
+            index = (index + 1) % count
+            guard += 1
+        used.add(index)
+        chosen.append(index)
+    return chosen
+
+
+def _pure_files():
+    if not PURE_ROOT.exists():
+        return []
+    return sorted(path for path in PURE_ROOT.glob("*.zip") if path.name.lower() != "pure.zip")
+
+
+def _ubfc_files():
+    if not UBFC_ROOT.exists():
+        return []
+    return sorted(
+        (path for path in UBFC_ROOT.glob("*.h5") if path.stem.isdigit()),
+        key=lambda item: int(item.stem),
+    )
+
+
+def _mmpd_files():
+    if not MMPD_ROOT.exists():
+        return []
+    paths = list(MMPD_ROOT.glob("subject*/p*.mat"))
+
+    def sort_key(path):
+        digits = "".join(char for char in path.parent.name if char.isdigit())
+        subject = int(digits) if digits else 0
+        return subject, path.name
+
+    paths.sort(key=sort_key)
+    return paths
+
+
+def validation_plan():
+    """验证段：原来的 8 段，再加上按场景均匀抽出的段。这些段不进训练。"""
+    global _PLAN
+    if _PLAN is not None:
+        return _PLAN
+    plan = []
+    grouped = {}
+    for path in _pure_files():
+        session = path.stem.split("-")[-1]
+        grouped.setdefault(session, []).append(path)
+    for order, session in enumerate(sorted(grouped)):
+        paths = grouped[session]
+        reserved = [path for path in paths if path.stem in HOLDOUT_STEMS]
+        pool = [path for path in paths if path.stem not in HOLDOUT_STEMS]
+        extra = max(0, PER_SCENE - len(reserved))
+        picked = reserved + [pool[index] for index in _spread_indexes(len(pool), extra, order * 2)]
+        activity = PURE_ACTIVITY.get(session, f"会话{session}")
+        for path in picked:
+            plan.append(
+                {
+                    "dataset": "PURE",
+                    "stem": path.stem,
+                    "path": str(path),
+                    "subject": path.stem.split("-")[0],
+                    "scene": f"会话{session}-{activity}",
+                    "activity": activity,
+                    "light": "indoor",
+                    "motion": activity,
+                }
+            )
+    ubfc = _ubfc_files()
+    indexes = set(_linspace_indexes(len(ubfc), min(UBFC_SUBJECTS, len(ubfc))))
+    for index, path in enumerate(ubfc):
+        if path.stem in HOLDOUT_STEMS:
+            indexes.add(index)
+    for index in sorted(indexes):
+        path = ubfc[index]
+        plan.append(
+            {
+                "dataset": "UBFC",
+                "stem": path.stem,
+                "path": str(path),
+                "subject": path.stem,
+                "scene": f"受试者{path.stem}",
+                "activity": "游戏任务",
+                "light": "indoor",
+                "motion": "受试者均匀",
+            }
+        )
+    from sources import _read_mmpd_labels
+
+    scenes = {}
+    for path in _mmpd_files():
+        labels = _read_mmpd_labels(path)
+        scenes.setdefault((labels["light"], labels["motion"]), []).append(path)
+    for order, key in enumerate(sorted(scenes)):
+        light, motion = key
+        paths = scenes[key]
+        reserved = [path for path in paths if path.stem in HOLDOUT_STEMS]
+        pool = [path for path in paths if path.stem not in HOLDOUT_STEMS]
+        extra = max(0, PER_SCENE - len(reserved))
+        picked = reserved + [pool[index] for index in _spread_indexes(len(pool), extra, order)]
+        for path in picked:
+            subject = "".join(char for char in path.parent.name if char.isdigit())
+            plan.append(
+                {
+                    "dataset": "MMPD",
+                    "stem": path.stem,
+                    "path": str(path),
+                    "subject": subject,
+                    "scene": f"{light} / {motion}",
+                    "activity": motion,
+                    "light": light,
+                    "motion": motion,
+                }
+            )
+    _PLAN = plan
+    return plan
+
+
+def validation_keys():
+    return {(item["dataset"], item["stem"]) for item in validation_plan()}
 
 
 def train_specs():
-    """各数据集里除留出 8 段以外的文件。pure.zip 是整包，不是一段会话。"""
+    """各数据集里除验证段以外的文件。pure.zip 是整包，不是一段会话。"""
+    banned = validation_keys()
     specs = []
-    if PURE_ROOT.exists():
-        for path in sorted(PURE_ROOT.glob("*.zip")):
-            if path.stem in HOLDOUT_STEMS or path.name.lower() == "pure.zip":
-                continue
-            specs.append({"dataset": "PURE", "path": path, "stem": path.stem})
-    if UBFC_ROOT.exists():
-        for path in sorted(UBFC_ROOT.glob("*.h5"), key=lambda item: int(item.stem) if item.stem.isdigit() else item.stem):
-            if path.stem in HOLDOUT_STEMS:
-                continue
-            specs.append({"dataset": "UBFC", "path": path, "stem": path.stem})
-    if MMPD_ROOT.exists():
-        for path in sorted(MMPD_ROOT.glob("subject*/p*.mat")):
-            if path.stem in HOLDOUT_STEMS:
-                continue
-            specs.append({"dataset": "MMPD", "path": path, "stem": path.stem})
+    for path in _pure_files():
+        if ("PURE", path.stem) in banned:
+            continue
+        specs.append({"dataset": "PURE", "path": path, "stem": path.stem})
+    for path in _ubfc_files():
+        if ("UBFC", path.stem) in banned:
+            continue
+        specs.append({"dataset": "UBFC", "path": path, "stem": path.stem})
+    for path in _mmpd_files():
+        if ("MMPD", path.stem) in banned:
+            continue
+        specs.append({"dataset": "MMPD", "path": path, "stem": path.stem})
     return specs
 
 
@@ -214,7 +367,10 @@ def _load_samples():
         folder = CACHE / dataset
         if not folder.exists():
             continue
+        banned = {item["stem"] for item in validation_plan() if item["dataset"] == dataset}
         for path in sorted(folder.glob("*.npz")):
+            if path.stem in banned:
+                continue
             packed = np.load(path, allow_pickle=True)
             if int(packed["usable"]) != 1:
                 continue
