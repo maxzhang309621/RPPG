@@ -272,26 +272,92 @@ def _orient_curve(curve):
     return shifted / peak
 
 
-def _load_rgb(spec):
+def _uint8_frames(video, count):
+    """只留下前 count 帧的副本，马上放开整段视频。mat 里的视频是 float32，整段大约 1.6 GB。"""
+    window = np.array(video[:count], copy=True)
+    base = getattr(video, "base", None)
+    del video
+    if hasattr(base, "close"):
+        base.close()
+    del base
+    gc.collect()
+    if window.dtype == np.uint8:
+        return window
+    peak = float(np.nanmax(window)) if window.size else 0.0
+    if peak <= 1.5:
+        window = window * 255.0
+    return np.clip(window, 0, 255).astype(np.uint8)
+
+
+def _rgb_from_frames(frames, bvp, fs):
     from rois import region_rgb
-    from sources import close_mmpd, open_mmpd, read_pure, read_ubfc, slice_mmpd
+    from sources import landmarks_for_frames
+
+    landmarks, rate = landmarks_for_frames(frames, FACE_MODEL)
+    if landmarks is None:
+        raise RuntimeError("没有检测到脸")
+    rgb_f, rgb_c, rgb_b, _ = region_rgb(frames, landmarks)
+    del frames, landmarks
+    gc.collect()
+    return rgb_f, rgb_c, rgb_b, np.asarray(bvp, dtype=np.float64), float(fs), float(rate)
+
+
+def _load_mmpd_window(path):
+    import scipy.io
+
+    packed = scipy.io.loadmat(str(path), variable_names=["video", "GT_ppg"])
+    video = packed.pop("video")
+    bvp = np.asarray(packed.pop("GT_ppg"), dtype=np.float64).reshape(-1)
+    del packed
+    count = int(round(15.0 * 30.0))
+    frames = _uint8_frames(video, count)
+    return _rgb_from_frames(frames, bvp[:count], 30.0)
+
+
+def _rgb_from_clip(clip):
+    from rois import region_rgb
+
+    rgb_f, rgb_c, rgb_b, _ = region_rgb(clip["frames"], clip["landmarks"])
+    rate = clip.get("face_detect_rate")
+    frames = clip.pop("frames", None)
+    del frames
+    gc.collect()
+    return (
+        rgb_f,
+        rgb_c,
+        rgb_b,
+        np.asarray(clip["bvp"], dtype=np.float64),
+        float(clip["fs"]),
+        float(0.0 if rate is None else rate),
+    )
+
+
+def _load_rgb(spec):
+    from sources import read_pure, read_ubfc
 
     path = spec["path"]
     frames_n = int(round(15.0 * 30.0))
     if spec["dataset"] == "PURE":
-        clip = read_pure(path, 0, frames_n, FACE_MODEL, "train")
-        rgb_f, rgb_c, rgb_b, _ = region_rgb(clip["frames"], clip["landmarks"])
-        return rgb_f, rgb_c, rgb_b, np.asarray(clip["bvp"], dtype=np.float64), float(clip["fs"])
+        return _rgb_from_clip(read_pure(path, 0, frames_n, FACE_MODEL, "train"))[:5]
     if spec["dataset"] == "UBFC":
-        clip = read_ubfc(path, 0, frames_n, FACE_MODEL, "train")
-        rgb_f, rgb_c, rgb_b, _ = region_rgb(clip["frames"], clip["landmarks"])
-        return rgb_f, rgb_c, rgb_b, np.asarray(clip["bvp"], dtype=np.float64), float(clip["fs"])
-    bundle = open_mmpd(path)
-    subject = path.stem.split("_")[0][1:]
-    clip = slice_mmpd(bundle, 0, frames_n, FACE_MODEL, "train", subject)
-    close_mmpd(bundle)
-    rgb_f, rgb_c, rgb_b, _ = region_rgb(clip["frames"], clip["landmarks"])
-    return rgb_f, rgb_c, rgb_b, np.asarray(clip["bvp"], dtype=np.float64), float(clip["fs"])
+        return _rgb_from_clip(read_ubfc(path, 0, frames_n, FACE_MODEL, "train"))[:5]
+    rgb_f, rgb_c, rgb_b, contact, fs, _rate = _load_mmpd_window(path)
+    return rgb_f, rgb_c, rgb_b, contact, fs
+
+
+def load_infer_arrays(item):
+    """验证段从第 0 帧取 15 秒，返回区域 RGB。MMPD 不把整段视频留在内存里。"""
+    from sources import read_pure, read_ubfc
+
+    path = Path(item["path"])
+    if not path.exists():
+        raise FileNotFoundError(str(path))
+    frames_n = int(round(15.0 * 30.0))
+    if item["dataset"] == "PURE":
+        return _rgb_from_clip(read_pure(path, 0, frames_n, FACE_MODEL, "validation"))
+    if item["dataset"] == "UBFC":
+        return _rgb_from_clip(read_ubfc(path, 0, frames_n, FACE_MODEL, "validation"))
+    return _load_mmpd_window(path)
 
 
 def _cache_path(spec):

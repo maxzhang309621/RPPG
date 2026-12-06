@@ -27,7 +27,7 @@ from network import (  # noqa: E402
     loss_and_grad,
     prepare,
 )
-from realtrain import count_cache, extract_all, infer_rgb, train_all, validation_plan  # noqa: E402
+from realtrain import count_cache, extract_all, infer_rgb, load_infer_arrays, train_all, validation_plan  # noqa: E402
 from rois import region_rgb  # noqa: E402
 from selfcheck import _paint  # noqa: E402
 from signals import measure_projection, project_regions  # noqa: E402
@@ -517,13 +517,8 @@ def main():
                 clip_id = f"{item['dataset']}_{stem}_f0"
                 face_rate = 1.0
             else:
-                clip = load_validation_clip(item)
-                rgb_f, rgb_c, rgb_b, _ = region_rgb(clip["frames"], clip["landmarks"])
-                contact = clip["bvp"]
-                fs = float(clip["fs"])
-                clip_id = clip["clip_id"]
-                face_rate = clip.get("face_detect_rate")
-                del clip
+                rgb_f, rgb_c, rgb_b, contact, fs, face_rate = load_infer_arrays(item)
+                clip_id = f"{item['dataset']}_{stem}_f0"
             network = infer_rgb(rgb_f, rgb_c, rgb_b, contact, fs, trained[item["dataset"]]["logits"])
             errors = _clip_errors(network, network.get("delay_ms"))
             measured = {
@@ -547,7 +542,7 @@ def main():
                 "dataset": item["dataset"],
                 "scene": item["scene"],
                 "stem": item["stem"],
-                "error": str(exc),
+                "error": f"{type(exc).__name__}: {exc}",
                 "passed": False,
             }
         payload["clips"].append(measured)
