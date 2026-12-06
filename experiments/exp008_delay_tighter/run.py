@@ -27,7 +27,7 @@ from network import (  # noqa: E402
     loss_and_grad,
     prepare,
 )
-from select import evaluate_regions  # noqa: E402
+from realtrain import count_cache, extract_all, infer_rgb, train_all  # noqa: E402
 from rois import region_rgb  # noqa: E402
 from selfcheck import _paint  # noqa: E402
 from signals import measure_projection, project_regions  # noqa: E402
@@ -440,38 +440,81 @@ def main():
     _keep_awake()
     print("grad check", flush=True)
     grad_rel = grad_check()
-    print("train", flush=True)
-    params, history, best_error = train()
+    params = initial_params()
     print("self-check", flush=True)
     report = self_check(params)
     out_dir = HERE / "outputs"
     out_dir.mkdir(parents=True, exist_ok=True)
+    if not report["passed"]:
+        payload = {"stopped": "自检未通过，没有用真人片段训练。", "self_check": report, "grad_rel": grad_rel}
+        (out_dir / "run.json").write_text(json.dumps(_jsonable(payload), ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps(_jsonable({"problems": report["problems"]}), ensure_ascii=False, indent=2), flush=True)
+        return 2
+    print("self-check passed", flush=True)
+    print("extract real clips", flush=True)
+    extract_counts = extract_all()
+    print("train real clips", flush=True)
+    trained = train_all()
+    inventory = count_cache()
     payload = {
         "experiment": "exp008_delay_tighter",
         "hard_gate": "removed",
         "search_edge": "unread_within_5ms",
         "bg_press": 6.0,
         "keep_floor": 0.35,
-        "what_this_is_not": "贴边不是读数。不把时延拉向 0，也不用时延换算心率。没有 bpm 交叉熵，没有 CDC。",
+        "what_this_is_not": "贴边不是读数。不把时延拉向 0，也不用时延换算心率。没有 bpm 交叉熵，没有 CDC。推理不用选波。",
         "grad_rel": grad_rel,
-        "train_history": history,
-        "proxy_mae_ms": best_error,
-        "params": {key: value.tolist() for key, value in params.items()},
+        "synthetic_train_steps": 0,
+        "real_train": {
+            dataset: {
+                "n_usable": item["n_usable"],
+                "steps": item["steps"],
+                "weights": item["weights"].tolist(),
+                "history": item["history"],
+            }
+            for dataset, item in trained.items()
+        },
+        "inventory": inventory,
+        "extract": extract_counts,
+        "params_delay": {key: value.tolist() for key, value in params.items()},
         "self_check": report,
         "clips": [],
     }
-    if not report["passed"]:
-        payload["stopped"] = "自检未通过，没有跑 8 段。"
-        (out_dir / "run.json").write_text(json.dumps(_jsonable(payload), ensure_ascii=False, indent=2), encoding="utf-8")
-        print(json.dumps(_jsonable({"problems": report["problems"]}), ensure_ascii=False, indent=2), flush=True)
-        return 2
-    print("self-check passed", json.dumps(_jsonable(report["network"]), ensure_ascii=False), flush=True)
+    trace_dir = HERE.parent / "exp007_delay_refine" / "outputs" / "traces"
     for spec in CLIP_LIST:
-        print(f"clip {spec['dataset']} {spec['path']}", flush=True)
+        print(f"infer {spec['dataset']} {spec['path']}", flush=True)
         try:
-            clip = load_clip_record(spec)
-            measured = evaluate_clip(clip, params)
-            del clip
+            stem = Path(spec["path"]).stem
+            cached = trace_dir / f"{stem}.npz"
+            if cached.exists():
+                packed = np.load(cached)
+                rgb_f, rgb_c, rgb_b = packed["rgb_f"], packed["rgb_c"], packed["rgb_b"]
+                contact = packed["bvp"]
+                fs = float(packed["fs"])
+                clip_id = f"{spec['dataset']}_{stem}_f0"
+                face_rate = 1.0
+            else:
+                clip = load_clip_record(spec)
+                rgb_f, rgb_c, rgb_b, _ = region_rgb(clip["frames"], clip["landmarks"])
+                contact = clip["bvp"]
+                fs = float(clip["fs"])
+                clip_id = clip["clip_id"]
+                face_rate = clip.get("face_detect_rate")
+                del clip
+            network = infer_rgb(rgb_f, rgb_c, rgb_b, contact, fs, trained[spec["dataset"]]["logits"])
+            errors = _clip_errors(network, network.get("delay_ms"))
+            measured = {
+                "clip_id": clip_id,
+                "dataset": spec["dataset"],
+                "tier": spec["tier"],
+                "path": spec["path"],
+                "start_frame": 0,
+                "fs": fs,
+                "face_detect_rate": face_rate,
+                "rotation_control": "not_collected",
+                "weights": network["weights"].tolist(),
+                **errors,
+            }
         except Exception as exc:  # noqa: BLE001
             measured = {"path": spec["path"], "dataset": spec["dataset"], "error": str(exc), "passed": False}
         payload["clips"].append(measured)

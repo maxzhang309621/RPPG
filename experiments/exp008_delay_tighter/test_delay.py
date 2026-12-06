@@ -111,6 +111,20 @@ def test_loss_center_is_the_planted_delay():
     del SOFTMAX_TEMP
 
 
+def test_holdout_clips_are_not_in_the_training_list():
+    from realtrain import HOLDOUT_STEMS, _logit_grad, train_specs
+
+    stems = {spec["stem"] for spec in train_specs()}
+    assert HOLDOUT_STEMS.isdisjoint(stems)
+    assert "pure" not in stems
+    assert any(spec["dataset"] == "PURE" for spec in train_specs())
+    weights = np.array([0.25, 0.25, 0.25, 0.25])
+    per_weight = np.array([1.0, -1.0, 0.0, 0.0])
+    grad = _logit_grad(weights, per_weight)
+    assert grad.shape == (4,)
+    assert abs(float(np.sum(grad))) < 1e-8
+
+
 if __name__ == "__main__":
     test_edge_is_unread()
     test_interior_peak_is_read()
@@ -119,4 +133,5 @@ if __name__ == "__main__":
     test_background_gain_does_not_zero_the_segment()
     test_emphasis_keeps_a_floor_and_does_not_move_a_matched_interval()
     test_loss_center_is_the_planted_delay()
+    test_holdout_clips_are_not_in_the_training_list()
     print("ok")

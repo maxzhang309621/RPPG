@@ -1,0 +1,406 @@
+"""用留出 8 段以外的 PURE、UBFC、MMPD 片段训练投影混合。
+
+损失是延迟分布的交叉熵，中心是该片段自己的窗内时延，不是 0。
+不用接触式心率做损失，也不用时延换算心率。
+推理时只用训练得到的混合权重，不再在 8 段上挑选波形。
+"""
+
+import gc
+import sys
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+EXP3 = HERE.parent / "exp003_region_arrival"
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+if str(EXP3) not in sys.path:
+    sys.path.insert(0, str(EXP3))
+
+from network import (  # noqa: E402
+    _delay_ok,
+    _softmax,
+    delay_distribution_loss,
+    fuse,
+    hugging_edge,
+    interval_hr_bpm,
+    parabolic_delay_ms,
+    prepare,
+)
+from select import project_named  # noqa: E402
+
+KINDS = ("luma", "green", "pos", "chrom")
+HOLDOUT_STEMS = {"01-01", "02-01", "1", "3", "p1_0", "p2_0", "p1_3", "p2_3"}
+PURE_ROOT = Path(r"F:\datasets\PURE")
+UBFC_ROOT = Path(r"F:\datasets\ubfc_h5")
+MMPD_ROOT = Path(r"F:\datasets\MMPDMamba\data\MMPD")
+FACE_MODEL = r"C:\Users\max\work\models\face_detection_yunet_2023mar.onnx"
+CACHE = HERE / "outputs" / "train_cache"
+LANDMARK_STRIDE = 8
+STEPS = 80
+BATCH = 8
+
+
+def train_specs():
+    """各数据集里除留出 8 段以外的文件。pure.zip 是整包，不是一段会话。"""
+    specs = []
+    if PURE_ROOT.exists():
+        for path in sorted(PURE_ROOT.glob("*.zip")):
+            if path.stem in HOLDOUT_STEMS or path.name.lower() == "pure.zip":
+                continue
+            specs.append({"dataset": "PURE", "path": path, "stem": path.stem})
+    if UBFC_ROOT.exists():
+        for path in sorted(UBFC_ROOT.glob("*.h5"), key=lambda item: int(item.stem) if item.stem.isdigit() else item.stem):
+            if path.stem in HOLDOUT_STEMS:
+                continue
+            specs.append({"dataset": "UBFC", "path": path, "stem": path.stem})
+    if MMPD_ROOT.exists():
+        for path in sorted(MMPD_ROOT.glob("subject*/p*.mat")):
+            if path.stem in HOLDOUT_STEMS:
+                continue
+            specs.append({"dataset": "MMPD", "path": path, "stem": path.stem})
+    return specs
+
+
+def _install_landmark_stride(stride):
+    import sources
+
+    original = sources.landmarks_for_frames
+
+    def wrapped(frames, model_path):
+        count = len(frames)
+        indexes = list(range(0, count, max(int(stride), 1)))
+        subset = frames[indexes]
+        landmarks, rate = original(subset, model_path)
+        if landmarks is None:
+            return None, 0.0
+        output = np.empty((count, landmarks.shape[1], landmarks.shape[2]), dtype=np.float64)
+        for position, index in enumerate(indexes):
+            end = indexes[position + 1] if position + 1 < len(indexes) else count
+            output[index:end] = landmarks[position]
+        return output, float(rate)
+
+    sources.landmarks_for_frames = wrapped
+    return original, sources
+
+
+def _restore_landmarks(original, sources):
+    sources.landmarks_for_frames = original
+
+
+def _label_delay(bundle):
+    """窗内时延。绝对值小于 2 ms 或贴着 ±40 ms 的不用，避免把损失中心放到 0 或窗边上。"""
+    beat = bundle.get("delay_ms")
+    corr = bundle.get("corr_delay_ms")
+    beat_ok = (
+        _delay_ok(beat)
+        and int(bundle.get("n_beats") or 0) >= 4
+        and (bundle.get("delay_std_ms") is None or float(bundle["delay_std_ms"]) <= 20.0)
+    )
+    corr_ok = _delay_ok(corr)
+    if beat_ok and corr_ok and np.sign(float(beat)) == np.sign(float(corr)) and abs(float(beat) - float(corr)) <= 12.0:
+        return float(beat)
+    if corr_ok:
+        return float(corr)
+    if beat_ok:
+        return float(beat)
+    return None
+
+
+def _orient_curve(curve):
+    values = np.asarray(curve, dtype=np.float64)
+    if values.size == 0 or not np.any(np.isfinite(values)):
+        return np.zeros(81, dtype=np.float64)
+    shifted = values - np.min(values)
+    peak = float(np.max(shifted))
+    if peak <= 1e-12:
+        return np.zeros_like(shifted)
+    return shifted / peak
+
+
+def _load_rgb(spec):
+    from rois import region_rgb
+    from sources import close_mmpd, open_mmpd, read_pure, read_ubfc, slice_mmpd
+
+    path = spec["path"]
+    frames_n = int(round(15.0 * 30.0))
+    if spec["dataset"] == "PURE":
+        clip = read_pure(path, 0, frames_n, FACE_MODEL, "train")
+        rgb_f, rgb_c, rgb_b, _ = region_rgb(clip["frames"], clip["landmarks"])
+        return rgb_f, rgb_c, rgb_b, np.asarray(clip["bvp"], dtype=np.float64), float(clip["fs"])
+    if spec["dataset"] == "UBFC":
+        clip = read_ubfc(path, 0, frames_n, FACE_MODEL, "train")
+        rgb_f, rgb_c, rgb_b, _ = region_rgb(clip["frames"], clip["landmarks"])
+        return rgb_f, rgb_c, rgb_b, np.asarray(clip["bvp"], dtype=np.float64), float(clip["fs"])
+    bundle = open_mmpd(path)
+    subject = path.stem.split("_")[0][1:]
+    clip = slice_mmpd(bundle, 0, frames_n, FACE_MODEL, "train", subject)
+    close_mmpd(bundle)
+    rgb_f, rgb_c, rgb_b, _ = region_rgb(clip["frames"], clip["landmarks"])
+    return rgb_f, rgb_c, rgb_b, np.asarray(clip["bvp"], dtype=np.float64), float(clip["fs"])
+
+
+def _cache_path(spec):
+    return CACHE / spec["dataset"] / f"{spec['stem']}.npz"
+
+
+def extract_spec(spec):
+    """抽出四条投影的延迟曲线和窗内时延。接触式心率不写入，不进损失。"""
+    destination = _cache_path(spec)
+    if destination.exists():
+        return "cached"
+    rgb_f, rgb_c, rgb_b, contact, fs = _load_rgb(spec)
+    curves = []
+    labels = []
+    hist = None
+    for kind in KINDS:
+        fore, cheek, background = project_named(rgb_f, rgb_c, rgb_b, kind, fs)
+        bundle = prepare(fore, cheek, background, contact, fs)
+        curves.append(_orient_curve(bundle["corr"]))
+        labels.append(_label_delay(bundle))
+        if kind == "luma":
+            hist = np.asarray(bundle["hist"], dtype=np.float64)
+    finite = [value for value in labels if value is not None]
+    target = None
+    if finite:
+        target = float(np.median(np.asarray(finite, dtype=np.float64)))
+        if not _delay_ok(target):
+            target = None
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        destination,
+        curves=np.stack(curves, axis=0),
+        target=np.float64(-999.0 if target is None else target),
+        usable=np.int8(0 if target is None else 1),
+        hist=np.zeros(curves[0].shape, dtype=np.float64) if hist is None else hist,
+        dataset=spec["dataset"],
+        stem=spec["stem"],
+    )
+    del rgb_f, rgb_c, rgb_b, contact
+    gc.collect()
+    return "usable" if target is not None else "skipped"
+
+
+def extract_all(stride=LANDMARK_STRIDE):
+    specs = train_specs()
+    original, sources = _install_landmark_stride(stride)
+    counts = {"cached": 0, "usable": 0, "skipped": 0, "failed": 0}
+    try:
+        for index, spec in enumerate(specs, start=1):
+            try:
+                status = extract_spec(spec)
+            except Exception as exc:  # noqa: BLE001
+                status = "failed"
+                print(f"extract fail {spec['dataset']} {spec['stem']}: {exc}", flush=True)
+            counts[status] = counts.get(status, 0) + 1
+            if index % 10 == 0 or index == len(specs):
+                print(
+                    f"extract {index}/{len(specs)} usable={counts['usable']} skipped={counts['skipped']} "
+                    f"cached={counts['cached']} failed={counts['failed']}",
+                    flush=True,
+                )
+    finally:
+        _restore_landmarks(original, sources)
+    counts["listed"] = len(specs)
+    return counts
+
+
+def _load_samples():
+    grouped = {"PURE": [], "UBFC": [], "MMPD": []}
+    if not CACHE.exists():
+        return grouped
+    for dataset, samples in grouped.items():
+        folder = CACHE / dataset
+        if not folder.exists():
+            continue
+        for path in sorted(folder.glob("*.npz")):
+            packed = np.load(path, allow_pickle=True)
+            if int(packed["usable"]) != 1:
+                continue
+            target = float(packed["target"])
+            if not _delay_ok(target):
+                continue
+            samples.append(
+                {
+                    "curves": np.asarray(packed["curves"], dtype=np.float64),
+                    "target": target,
+                    "stem": str(packed["stem"]),
+                }
+            )
+    return grouped
+
+
+def _mixture(curves, logits):
+    weights = _softmax(np.asarray(logits, dtype=np.float64))
+    mixed = np.zeros(curves.shape[1], dtype=np.float64)
+    for index, weight in enumerate(weights):
+        mixed = mixed + float(weight) * curves[index]
+    return mixed, weights
+
+
+def _logit_grad(weights, per_weight):
+    """softmax 的雅可比。per_weight 是损失对混合权重的导数。"""
+    dotted = float(np.dot(weights, per_weight))
+    return weights * (per_weight - dotted)
+
+
+def train_logits(samples, steps=STEPS, batch=BATCH, seed=0):
+    """只更新投影混合。损失中心是片段时延，不是 0，也不是心率。"""
+    logits = np.zeros(len(KINDS), dtype=np.float64)
+    if not samples:
+        return logits, [{"step": 0, "loss": None, "delay_mae_ms": None, "n": 0}]
+    rng = np.random.default_rng(seed)
+    moment = np.zeros_like(logits)
+    velocity = np.zeros_like(logits)
+    beta1, beta2, lr = 0.9, 0.999, 0.08
+    history = []
+
+    def epoch_stats(current):
+        losses = []
+        errors = []
+        for sample in samples:
+            mixed, _ = _mixture(sample["curves"], current)
+            loss, _ = delay_distribution_loss(mixed, sample["target"])
+            peak = parabolic_delay_ms(mixed)
+            losses.append(loss)
+            errors.append(40.0 if peak is None else abs(float(peak) - sample["target"]))
+        return float(np.mean(losses)), float(np.mean(errors))
+
+    loss0, mae0 = epoch_stats(logits)
+    history.append({"step": 0, "loss": loss0, "delay_mae_ms": mae0, "n": len(samples)})
+    print(f"train n={len(samples)} step 0 loss={loss0:.4f} delay_mae_ms={mae0:.3f}", flush=True)
+    best = logits.copy()
+    best_loss = loss0
+    for step in range(1, steps + 1):
+        grad = np.zeros_like(logits)
+        losses = []
+        chosen = rng.choice(len(samples), size=min(batch, len(samples)), replace=False)
+        for index in chosen:
+            sample = samples[int(index)]
+            mixed, weights = _mixture(sample["curves"], logits)
+            loss, grad_score = delay_distribution_loss(mixed, sample["target"])
+            if not np.isfinite(loss):
+                continue
+            losses.append(loss)
+            per_weight = np.array(
+                [float(np.dot(grad_score, sample["curves"][kind])) for kind in range(len(KINDS))],
+                dtype=np.float64,
+            )
+            grad += _logit_grad(weights, per_weight) / len(chosen)
+        moment = beta1 * moment + (1.0 - beta1) * grad
+        velocity = beta2 * velocity + (1.0 - beta2) * (grad ** 2)
+        mhat = moment / (1.0 - beta1 ** step)
+        vhat = velocity / (1.0 - beta2 ** step)
+        logits = logits - lr * mhat / (np.sqrt(vhat) + 1e-8)
+        if step % 10 == 0 or step == steps:
+            loss_now, mae_now = epoch_stats(logits)
+            history.append({"step": step, "loss": loss_now, "delay_mae_ms": mae_now, "n": len(samples)})
+            print(f"train n={len(samples)} step {step} loss={loss_now:.4f} delay_mae_ms={mae_now:.3f}", flush=True)
+            if loss_now < best_loss:
+                best_loss = loss_now
+                best = logits.copy()
+    return best, history
+
+
+def train_all(steps=STEPS):
+    grouped = _load_samples()
+    trained = {}
+    for dataset, samples in grouped.items():
+        print(f"dataset {dataset} usable {len(samples)}", flush=True)
+        logits, history = train_logits(samples, steps=steps, seed={"PURE": 1, "UBFC": 2, "MMPD": 3}[dataset])
+        trained[dataset] = {
+            "logits": logits,
+            "weights": _softmax(logits),
+            "history": history,
+            "n_usable": len(samples),
+            "steps": steps,
+        }
+    return trained
+
+
+def infer_rgb(rgb_f, rgb_c, rgb_b, contact, fs, logits):
+    """一组混合权重，一条融合波形，一个时延。不在候选波形里挑误差最小的。"""
+    weights = _softmax(np.asarray(logits, dtype=np.float64))
+    curves = []
+    waves = []
+    luma_bundle = None
+    for kind in KINDS:
+        fore, cheek, background = project_named(rgb_f, rgb_c, rgb_b, kind, fs)
+        bundle = prepare(fore, cheek, background, contact, fs)
+        curves.append(_orient_curve(bundle["corr"]))
+        if kind == "luma":
+            luma_bundle = bundle
+        waves.append(None)
+        bundle["_kind"] = kind
+        waves[-1] = bundle
+    curves = np.stack(curves, axis=0)
+    mixed, weights = _mixture(curves, logits)
+    delay = parabolic_delay_ms(mixed)
+    if delay is not None and (hugging_edge(delay) or abs(float(delay)) < 2.0):
+        delay = None
+    contact_hr = None
+    pre_hr = None
+    if luma_bundle is not None and luma_bundle["contact"] is not None:
+        contact_hr, _ = interval_hr_bpm(luma_bundle["contact"], fs)
+        pre_hr, _ = interval_hr_bpm(0.5 * (luma_bundle["raw_f"] + luma_bundle["raw_c"]), fs)
+    enhanced = None
+    post_hr = None
+    post_count = 0
+    if delay is not None:
+        fused = None
+        for weight, bundle in zip(weights, waves):
+            piece = fuse(bundle["cleaned_f"], bundle["cleaned_c"], float(delay), fs)
+            piece = piece - np.mean(piece)
+            scale = float(np.std(piece))
+            if scale > 1e-8:
+                piece = piece / scale
+            fused = float(weight) * piece if fused is None else fused + float(weight) * piece
+        enhanced = fused
+        post_hr, post_count = interval_hr_bpm(enhanced, fs)
+    return {
+        "delay_ms": None if delay is None else float(delay),
+        "attention_delay_ms": None if delay is None else float(delay),
+        "enhanced_hr_bpm": post_hr,
+        "enhanced_peak_count": post_count,
+        "contact_hr_bpm": contact_hr,
+        "pre_fusion_hr_bpm": pre_hr,
+        "weights": weights,
+        "weight_max": None if luma_bundle is None else luma_bundle["weight_max"],
+        "wave": "trained_mixture",
+        "reason": "ok" if delay is not None else "no_delay_peak",
+    }
+
+
+def _main():
+    command = sys.argv[1] if len(sys.argv) > 1 else "extract"
+    if command == "extract":
+        print(extract_all(), flush=True)
+        return
+    if command == "train":
+        trained = train_all()
+        for dataset, item in trained.items():
+            weights = ", ".join(f"{kind}={weight:.3f}" for kind, weight in zip(KINDS, item["weights"]))
+            print(dataset, "n", item["n_usable"], weights, flush=True)
+        return
+    raise SystemExit(f"未知命令 {command}")
+
+
+if __name__ == "__main__":
+    _main()
+
+
+def count_cache():
+    grouped = _load_samples()
+    listed = train_specs()
+    by_dataset = {}
+    for spec in listed:
+        by_dataset.setdefault(spec["dataset"], {"listed": 0, "files": 0, "usable": 0})
+        by_dataset[spec["dataset"]]["listed"] += 1
+    for dataset, samples in grouped.items():
+        folder = CACHE / dataset
+        files = 0 if not folder.exists() else len(list(folder.glob("*.npz")))
+        by_dataset.setdefault(dataset, {"listed": 0, "files": 0, "usable": 0})
+        by_dataset[dataset]["files"] = files
+        by_dataset[dataset]["usable"] = len(samples)
+    return {"listed": len(listed), "by_dataset": by_dataset, "holdout_excluded": sorted(HOLDOUT_STEMS)}
