@@ -660,30 +660,42 @@ def write_remaining():
     return len(lines)
 
 
-def extract_batch(start, count):
-    """新进程里只抽一小批，避免读了几十段大视频之后文件句柄或内存出错。"""
+def extract_batch(count):
+    """新进程里只抽还没缓存的一小批。一批开头就读失败的记下来，不再卡住后面的。"""
     listing = CACHE.parent / "remaining_train.txt"
+    if not listing.exists():
+        write_remaining()
     lines = [line for line in listing.read_text(encoding="utf-8").splitlines() if line.strip()]
-    batch = lines[int(start) : int(start) + int(count)]
+    pending = []
+    for line in lines:
+        dataset, stem, file_path = line.split("\t", 2)
+        spec = {"dataset": dataset, "stem": stem, "path": Path(file_path)}
+        if _cache_path(spec).exists() or _cache_path(spec).with_suffix(".fail").exists():
+            continue
+        pending.append(spec)
+    if not pending:
+        print("NONE_LEFT", flush=True)
+        return
+    batch = pending[: int(count)]
     original, sources = _install_landmark_stride(LANDMARK_STRIDE)
+    stopped = False
     try:
-        for line in batch:
-            dataset, stem, file_path = line.split("\t", 2)
-            spec = {"dataset": dataset, "stem": stem, "path": Path(file_path)}
-            if _cache_path(spec).exists():
-                print("cached", dataset, stem, flush=True)
-                continue
+        for index, spec in enumerate(batch):
             try:
                 status = extract_spec(spec)
-                print(status, dataset, stem, flush=True)
+                print(status, spec["dataset"], spec["stem"], flush=True)
             except Exception as exc:  # noqa: BLE001
-                print(f"extract fail {dataset} {stem}: {type(exc).__name__}: {exc}", flush=True)
+                print(f"extract fail {spec['dataset']} {spec['stem']}: {type(exc).__name__}: {exc}", flush=True)
+                if index == 0:
+                    _cache_path(spec).with_suffix(".fail").write_text(str(exc), encoding="utf-8")
                 if "Errno 22" in str(exc):
+                    stopped = True
                     print("STOP_BATCH", flush=True)
                     break
     finally:
         _restore_landmarks(original, sources)
-    print("BATCH_DONE", flush=True)
+    left = len(pending) - (0 if stopped else len(batch))
+    print(f"LEFT {max(left, 0)}", flush=True)
 
 
 def _main():
@@ -695,7 +707,7 @@ def _main():
         write_remaining()
         return
     if command == "batch":
-        extract_batch(int(sys.argv[2]), int(sys.argv[3]))
+        extract_batch(int(sys.argv[2]))
         return
     if command == "train":
         trained = train_all()
