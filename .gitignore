@@ -15,6 +15,9 @@ experiments/**/outputs/
 
 # 人脸与生理数据不进版本库
 data/
+# exp003 的 data/ 是官方源码包，不是数据集
+!experiments/exp003_rpm_distill/data/
+!experiments/exp003_rpm_distill/data/**
 **/*sample*.zip
 **/*.mat
 
