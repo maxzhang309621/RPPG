@@ -1,0 +1,18 @@
+# 两次运行共用。步数在计时之后写入，跑的时候以命令行为准，并记进 records。
+seed: 0
+batch_size: 16
+lr: 0.001
+steps: 1902
+window: 160
+emit: 32
+hop: 32
+segment_frames: 300
+warmup: 32
+fs: 30
+band_hz: [0.75, 3.0]
+holdout_fraction: 0.2
+mmpd_trials: [0, 5, 10, 15]
+detect_stride: 2
+variant_run1: draft
+variant_run2: bounded-correction
+correction_limit: 1.0
