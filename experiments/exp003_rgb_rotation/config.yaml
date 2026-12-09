@@ -14,3 +14,5 @@ holdout_fraction: 0.2
 mmpd_trials: [0, 5, 10, 15]
 detect_stride: 2
 variant_run1: draft
+variant_run2: bounded-correction
+correction_limit: 1.0

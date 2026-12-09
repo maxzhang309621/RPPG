@@ -34,9 +34,11 @@ def set_seed(seed):
 
 
 def build_model(variant):
-    if variant != "draft":
-        raise SystemExit(f"还没有这个变体: {variant}")
-    return RGBRotation()
+    if variant == "draft":
+        return RGBRotation()
+    if variant == "bounded-correction":
+        return RGBRotation(correction_limit=1.0)
+    raise SystemExit(f"还没有这个变体: {variant}")
 
 
 def git_hash():

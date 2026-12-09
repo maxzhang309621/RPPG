@@ -131,9 +131,13 @@ class TemporalAttention(nn.Module):
 
 
 class Correction(nn.Module):
-    """去掉与上一帧光照方向平行的新息，再写入有界校正。没有近红外支路。"""
+    """去掉与上一帧光照方向平行的新息，再写入校正。没有近红外支路。
 
-    def __init__(self):
+    limit 为 None 时就是现稿：模长只由 alpha 和写入矩阵决定。
+    设了 limit 时，在这条公式之后把校正缩到该模长以内，方向不变。
+    """
+
+    def __init__(self, limit=None):
         super().__init__()
         self.map = _linear(WIDTH, WIDTH)
         self.write = _linear(WIDTH, WIDTH)
@@ -142,6 +146,7 @@ class Correction(nn.Module):
         self.w1 = nn.Parameter(torch.zeros(()))
         self.w2 = nn.Parameter(torch.zeros(()))
         self.w0 = nn.Parameter(torch.zeros(()))
+        self.limit = limit
 
     def forward(self, z_pred, attended, light, activity):
         predicted = self.map(z_pred)
@@ -154,18 +159,21 @@ class Correction(nn.Module):
         ratio = removed.norm(dim=-1) / (predicted.norm(dim=-1) + 1e-3)
         alpha = torch.sigmoid(self.w1 * (1.0 - activity) + self.w2 * (1.0 - ratio) + self.w0)
         correction = alpha.unsqueeze(-1) * self.write(removed)
+        if self.limit is not None:
+            norm = correction.norm(dim=-1, keepdim=True).clamp_min(1e-3)
+            correction = correction * (self.limit / norm).clamp(max=1.0)
         return correction, light_next, alpha
 
 
 class RGBRotation(nn.Module):
     """按现稿的顺序走完每一帧。状态在序列开头为 0，频率用设计初值。"""
 
-    def __init__(self):
+    def __init__(self, correction_limit=None):
         super().__init__()
         self.stem = SpatialStem()
         self.spatial = SpatialAttention()
         self.temporal = TemporalAttention()
-        self.correction = Correction()
+        self.correction = Correction(limit=correction_limit)
         self.readout = _linear(WIDTH, 1)
         nn.init.normal_(self.readout.weight, std=0.01)
         self.phi = nn.Parameter(torch.zeros(BLOCKS))

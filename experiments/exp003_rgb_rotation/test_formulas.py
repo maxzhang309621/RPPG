@@ -83,6 +83,19 @@ def test_frequency_clip_and_rgb_only():
     assert "nir" not in names
 
 
+def test_bounded_correction_stays_finite():
+    torch.manual_seed(0)
+    model = RGBRotation(correction_limit=1.0)
+    with torch.no_grad():
+        model.correction.write.weight.mul_(1000.0)
+    frames = torch.randn(1, 400, 3, 64, 64)
+    output = model(frames, torch.rand(1, 400), torch.ones(1, 400))
+    norms = output["correction"].norm(dim=-1)
+    assert float(norms.max()) <= 1.0 + 1e-4
+    assert torch.isfinite(output["wave"]).all()
+    assert torch.isfinite(output["state"]).all()
+
+
 def test_sine_heart_rate():
     import numpy as np
 
@@ -121,6 +134,7 @@ if __name__ == "__main__":
     test_frequency_step_is_clipped()
     test_frequency_clip_and_rgb_only()
     test_loss_weights_match_the_draft_example()
+    test_bounded_correction_stays_finite()
     test_sine_heart_rate()
     test_backward_on_cuda_if_present()
     print("formula checks passed")
