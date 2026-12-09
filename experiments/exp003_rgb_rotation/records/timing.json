@@ -1,0 +1,49 @@
+{
+  "tag": "timing",
+  "variant": "draft",
+  "steps": 8,
+  "batch_size": 16,
+  "lr": 0.001,
+  "seed": 0,
+  "parameters": 28804,
+  "train_minutes": 0.24384276072184244,
+  "device": "cuda",
+  "git": "95e5fe309fd9949001892df399831802bf0db9fd",
+  "train_videos": 185,
+  "holdout_videos": 48,
+  "windows": 10151,
+  "holdout_subjects": {
+    "UBFC": [
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49
+    ],
+    "PURE": [
+      9,
+      10
+    ],
+    "MMPD": [
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33
+    ]
+  },
+  "final_loss": {
+    "step": 8,
+    "loss": 0.4918813407421112,
+    "seconds": 14.629221677780151,
+    "pulse": 1.002782341092825,
+    "hold": 0.00043701551476260647,
+    "dark": 0.0,
+    "attn": 0.041253287345170975
+  }
+}
